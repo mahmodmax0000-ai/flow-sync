@@ -63,7 +63,68 @@ def mangafire_vrf(relative_path: str, params: dict) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 
+def extract_img(base_url: str, card) -> str | None:
+    img = card.find("img")
+    if not img:
+        return None
+    for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "src"):
+        val = (img.get(attr) or "").strip()
+        if val and not val.lower().startswith("data:") and not val.lower().endswith(".svg"):
+            return urljoin(base_url + "/", val.replace(" ", "%20"))
+    return None
+
+
 def fetch_mangafire(session: requests.Session, base_url: str, source_id: str) -> list[dict]:
+    # 1) سحب صفحة /updated أولاً لأنها تحتوي على أحدث الفصول الحقيقية بأرقامها وأوقات نزولها
+    r_upd = session.get(
+        f"{base_url}/updated",
+        headers={"Referer": f"{base_url}/", "Accept-Language": "en-US,en;q=0.9"},
+        timeout=20,
+    )
+    if r_upd.status_code == 200 and r_upd.text:
+        soup = BeautifulSoup(r_upd.text, "html.parser")
+        items, seen = [], set()
+        for unit in soup.select("div.original div.unit, div.unit"):
+            a = unit.select_one("div.info a[href*='/manga/'], a[href*='/manga/']")
+            if not a or not a.get("href"):
+                continue
+            slug_part = a["href"].split("/manga/")[-1].strip("/").split("?")[0].split("#")[0]
+            hid = slug_part.rsplit(".", 1)[-1] if "." in slug_part else slug_part
+            if not hid or hid in seen:
+                continue
+            seen.add(hid)
+            title = a.get_text(" ", strip=True)
+            if not title:
+                continue
+            cover = extract_img(base_url, unit)
+            type_el = unit.select_one(".type")
+            m_type = type_el.get_text(" ", strip=True).lower() if type_el else "manga"
+
+            latest_ch, updated_at = "", ""
+            ch_link = unit.select_one("ul.content li a[href*='/read/'], a[href*='/read/']")
+            if ch_link:
+                spans = [s.get_text(" ", strip=True) for s in ch_link.select("span")]
+                ch_txt = spans[0] if spans else ch_link.get_text(" ", strip=True)
+                nm = re.search(r"(\d+(?:\.\d+)?)", ch_txt)
+                if nm:
+                    latest_ch = nm.group(1)
+                if len(spans) > 1:
+                    updated_at = spans[-1]
+
+            items.append({
+                "id": hid,
+                "title": title,
+                "cover": cover,
+                "source_id": source_id,
+                "latest_chapter": latest_ch,
+                "updated_at": updated_at,
+                "status": "ongoing",
+                "type": m_type,
+            })
+        if items:
+            return items[:25]
+
+    # 2) بديل احتياطي عبر API الموقّع بـ VRF في حال عدم توفر صفحة /updated
     params = {"page": "1", "sort": "chapter_updated_at:desc"}
     params["vrf"] = mangafire_vrf("/titles", params)
     url = f"{base_url}/api/titles?{urlencode(sorted(params.items()))}"
@@ -107,17 +168,6 @@ def fetch_mangafire(session: requests.Session, base_url: str, source_id: str) ->
             "type": str(obj.get("type") or "manga"),
         })
     return items[:25]
-
-
-def extract_img(base_url: str, card) -> str | None:
-    img = card.find("img")
-    if not img:
-        return None
-    for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "src"):
-        val = (img.get(attr) or "").strip()
-        if val and not val.lower().startswith("data:") and not val.lower().endswith(".svg"):
-            return urljoin(base_url + "/", val.replace(" ", "%20"))
-    return None
 
 
 def parse_mangatek(html: str, base_url: str, source_id: str) -> list[dict]:
@@ -279,7 +329,7 @@ def main():
                 "source_id": src["id"],
                 "action": "feed",
                 "params": {"type": "latest", "page": "1"},
-                "ttl_sec": 1800,
+                "ttl_sec": 3600,
                 "data": {
                     "ok": True,
                     "latency_ms": ms,
