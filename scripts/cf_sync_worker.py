@@ -1,36 +1,17 @@
-import base64
 import os
 import re
 import time
 from datetime import datetime, timezone
-from urllib.parse import urljoin, unquote, urlencode
+from urllib.parse import urljoin, unquote
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/api/v1/sources.php")
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "")
 
-MANGAFIRE_VRF_ROUNDS = [
-    (
-        base64.b64decode("yINlmUNho8VYJT+ibTIP+9ESiULpVEtMOoD6U6lRE0R/xwXo/Xp9NrUgC4cw/Lmo33vUyjUE40kUoEWIr/fxfNNcq2s79ShQ5NhNrFnJ4hXPwOu/SuXzIbuTQKGFvfm08E9jvCfqAtoDqvQq3dVWPQFmJjgvkISBeXY3BgANR+yVnjGbcxZ47d6kLNfZPIayTq3/YGySb1KuVZodWp/WGNAO5pfMcpaK53Hhs0allBszaMaxuouOwdxbwgxIw6YunSsXjI05Yi0j9j4eHKfSXR8Ifo/Od+8iamRfCXTyvm7NGRGYdcQ0ywcK/u6RXhrbcCm4t2eCtrDgQVecJGkQ+A=="),
-        base64.b64decode("0Ec58JOY3uBzJK9m3zqIOpdlF7UFiax9DmA="),
-        90,
-    ),
-    (
-        base64.b64decode("IUFltCxD3Oc2cwCgkJffthaOg9cgPUb0LgW6H/VtfcF0kc5F25t+aWj6JH9VOhOaY0rAFdUxlDnl5BLNvwEJvQtP5qcw7vdb/K+chnbwnspSHT8mz5lqwz41TezG0hkO06FTjJZhsyNuFLDpD2ZZxQj/QIRcF90zpmQ7Byu483WsQqUE0C342HL+JXngRB6fRzxRyVTaKu83h7UYTJ0QMt6ixFh6S3F8gqkKwrGTL3jHNBsD45UnifK8+RGtishQV2K3rujLKEkiZxpr2dYcudFW4oFsDKhad3CLBvuyTqsCo4B7mL5IKQ1vXo/MOOvq1I1d8ar9X6Ttu5KF4fZgiA=="),
-        base64.b64decode("AAdjb1iPY8CiDmq9H34tKTBF8a3oDQ=="),
-        53,
-    ),
-    (
-        base64.b64decode("NQHlu1/wVO5EmkwQymF810qqY2xG1k2obcas4Z9mCsPEIFl9pRIjFxbJ7ybMHbBckT5Ton85E0FOeHezbh/mjlEYpmpnlXOS8dgrqeq2KfxImTh1YK9y0PeMNhzA1OQzSY9brYOJq/l2QnE/hwOeZIhPixVSKIUlDb5vLcH6RWKxkIEMuP0bDwIqQ71AJJaEaMJL7A6YtyIwoRT+L5v4aZzodN/0+3nOGsfblFjgxSfPzVDjNFeNl5P26+kEC/8AHgdrpAbt3hHz3HrRN1Y6e+JHgF7ncFWnoF0y3THL1S71WgWGCa6KtSzTCCG58n68nTyj2T3Sshk7utqCtMi/ZQ=="),
-        base64.b64decode("DELOJgPsVaCcblDtTGMdHzM="),
-        186,
-    ),
-]
-
+# المصادر المحمية بـ Cloudflare التي تنجح عبر بصمة Chrome TLS
+# (تم استبعاد mangafire_en و mangatek ليعملا بالـ Fallback المحلي الصامت بأحدث الفصول الحقيقية)
 CF_SOURCES = [
-    {"id": "mangafire_en", "base": "https://mangafire.to", "engine": "mangafire_vrf"},
-    {"id": "mangatek", "base": "https://mangatek.com", "engine": "mangatek"},
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara"},
     {"id": "olympustaff", "base": "https://olympustaff.com", "engine": "themesia"},
     {"id": "3asq", "base": "https://3asq.online", "engine": "madara"},
@@ -45,22 +26,106 @@ CF_SOURCES = [
     {"id": "kingofshojo_en", "base": "https://kingofshojo.com", "engine": "themesia"},
 ]
 
+ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+LOCKED_MARKERS = (
+    "🔒", "🔐", "مقفل", "مدفوع", "عملات", "كوين", "premium", "locked",
+    "early access", "vip", "coin", "fastpass", "premium-block", "fa-lock"
+)
+AR_MONTHS = {
+    "يناير": "January", "فبراير": "February", "مارس": "March",
+    "أبريل": "April", "ابريل": "April", "مايو": "May", "يونيو": "June",
+    "يوليو": "July", "أغسطس": "August", "اغسطس": "August",
+    "سبتمبر": "September", "أكتوبر": "October", "اكتوبر": "October",
+    "نوفمبر": "November", "ديسمبر": "December", "،": ",",
+}
 
-def mangafire_vrf(relative_path: str, params: dict) -> str:
-    filtered = sorted((k, str(v)) for k, v in params.items() if k != "vrf" and str(v) != "")
-    qs = "&".join(f"{k}={v}" for k, v in filtered)
-    payload = f"{relative_path}?{qs}" if qs else relative_path
-    data = payload.encode("utf-8")
-    for sbox, key, iv in MANGAFIRE_VRF_ROUNDS:
-        out = bytearray(len(data))
-        prev = iv
-        klen = len(key)
-        for i, b in enumerate(data):
-            mapped = sbox[(b ^ key[i % klen] ^ prev) & 0xFF]
-            out[i] = mapped
-            prev = mapped
-        data = bytes(out)
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
+    if not label:
+        return 0
+    raw = label.translate(ARABIC_DIGITS).strip()
+    if not raw:
+        return 0
+    lower = raw.lower()
+
+    # 1. ISO-8601
+    m_iso = re.search(r"(\d{4})-(\d{2})-(\d{2})(?:[Tt\s](\d{2}):(\d{2})(?::(\d{2}))?)?", raw)
+    if m_iso:
+        try:
+            y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+            hh = int(m_iso.group(4)) if m_iso.group(4) else 0
+            mm = int(m_iso.group(5)) if m_iso.group(5) else 0
+            ss = int(m_iso.group(6)) if m_iso.group(6) else 0
+            dt = datetime(y, mo, d, hh, mm, ss, tzinfo=timezone.utc)
+            ts = int(dt.timestamp() * 1000)
+            if not m_iso.group(4) and ts > now_ms - 3_600_000:
+                return now_ms - (6 * 3_600_000)
+            return min(ts, now_ms)
+        except Exception:
+            pass
+
+    # 2. تواريخ نصية (Nov 20, 2026 أو 20 نوفمبر 2026)
+    norm_date = raw
+    for ar_m, en_m in AR_MONTHS.items():
+        if ar_m in norm_date:
+            norm_date = norm_date.replace(ar_m, en_m)
+    if re.search(r"\d{4}", norm_date) and 8 <= len(norm_date) <= 32:
+        for fmt in ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
+            try:
+                dt = datetime.strptime(norm_date, fmt).replace(tzinfo=timezone.utc)
+                ts = int(dt.timestamp() * 1000)
+                if ts > now_ms - 3_600_000:
+                    return now_ms - (6 * 3_600_000)
+                return min(ts, now_ms)
+            except Exception:
+                pass
+
+    # 3. وقت نسبي عربي وإنجليزي
+    m_num = re.search(r"(\d+)", lower)
+    num = int(m_num.group(1)) if m_num else None
+
+    age_ms = None
+    if any(k in lower for k in ("الآن", "الان", "just now", "moments ago")):
+        age_ms = 15_000
+    elif any(k in lower for k in ("ثان", "ثوان", "sec")) or re.search(r"\b\d+\s*s\b", lower):
+        age_ms = (num or 15) * 1_000
+    elif "دقيقتين" in lower:
+        age_ms = 2 * 60_000
+    elif any(k in lower for k in ("دقيق", "دقائق", "دقايق", "min")) or re.search(r"\b\d+\s*m\b", lower):
+        age_ms = (num or 1) * 60_000
+    elif "ساعتين" in lower:
+        age_ms = 2 * 3_600_000
+    elif any(k in lower for k in ("ساع", "hour", "hr")) or re.search(r"\b\d+\s*h\b", lower):
+        age_ms = (num or 1) * 3_600_000
+    elif "يومين" in lower:
+        age_ms = 2 * 86_400_000
+    elif any(k in lower for k in ("أمس", "امس", "البارح", "yesterday")):
+        age_ms = 86_400_000
+    elif any(k in lower for k in ("يوم", "أيام", "ايام", "day")) or re.search(r"\b\d+\s*d\b", lower):
+        age_ms = (num or 1) * 86_400_000
+    elif any(k in lower for k in ("أسبوعين", "اسبوعين")):
+        age_ms = 14 * 86_400_000
+    elif any(k in lower for k in ("أسبوع", "اسبوع", "أسابيع", "اسابيع", "week")) or re.search(r"\b\d+\s*w\b", lower):
+        age_ms = (num or 1) * 7 * 86_400_000
+    elif "شهرين" in lower:
+        age_ms = 60 * 86_400_000
+    elif any(k in lower for k in ("شهر", "أشهر", "اشهر", "month")) or re.search(r"\b\d+\s*mo\b", lower):
+        age_ms = (num or 1) * 30 * 86_400_000
+    elif any(k in lower for k in ("سنة", "سنه", "سنوات", "year")) or re.search(r"\b\d+\s*y\b", lower):
+        age_ms = (num or 1) * 365 * 86_400_000
+    elif any(k in lower for k in ("اليوم", "today")):
+        age_ms = 6 * 3_600_000
+
+    if age_ms is not None:
+        return max(1, now_ms - age_ms)
+    return 0
+
+
+def is_locked_node(node, href: str = "", text: str = "") -> bool:
+    blob = f"{str(node).lower()} {href.lower()} {text.lower()}"
+    if href.strip() in ("", "#") or href.lower().startswith("javascript:"):
+        return True
+    return any(mk in blob for mk in LOCKED_MARKERS)
 
 
 def extract_img(base_url: str, card) -> str | None:
@@ -74,133 +139,21 @@ def extract_img(base_url: str, card) -> str | None:
     return None
 
 
-def fetch_mangafire(session: requests.Session, base_url: str, source_id: str) -> list[dict]:
-    # 1) سحب صفحة /updated أولاً لأنها تحتوي على أحدث الفصول الحقيقية بأرقامها وأوقات نزولها
-    r_upd = session.get(
-        f"{base_url}/updated",
-        headers={"Referer": f"{base_url}/", "Accept-Language": "en-US,en;q=0.9"},
-        timeout=20,
-    )
-    if r_upd.status_code == 200 and r_upd.text:
-        soup = BeautifulSoup(r_upd.text, "html.parser")
-        items, seen = [], set()
-        for unit in soup.select("div.original div.unit, div.unit"):
-            a = unit.select_one("div.info a[href*='/manga/'], a[href*='/manga/']")
-            if not a or not a.get("href"):
-                continue
-            slug_part = a["href"].split("/manga/")[-1].strip("/").split("?")[0].split("#")[0]
-            hid = slug_part.rsplit(".", 1)[-1] if "." in slug_part else slug_part
-            if not hid or hid in seen:
-                continue
-            seen.add(hid)
-            title = a.get_text(" ", strip=True)
-            if not title:
-                continue
-            cover = extract_img(base_url, unit)
-            type_el = unit.select_one(".type")
-            m_type = type_el.get_text(" ", strip=True).lower() if type_el else "manga"
-
-            latest_ch, updated_at = "", ""
-            ch_link = unit.select_one("ul.content li a[href*='/read/'], a[href*='/read/']")
-            if ch_link:
-                spans = [s.get_text(" ", strip=True) for s in ch_link.select("span")]
-                ch_txt = spans[0] if spans else ch_link.get_text(" ", strip=True)
-                nm = re.search(r"(\d+(?:\.\d+)?)", ch_txt)
-                if nm:
-                    latest_ch = nm.group(1)
-                if len(spans) > 1:
-                    updated_at = spans[-1]
-
-            items.append({
-                "id": hid,
-                "title": title,
-                "cover": cover,
-                "source_id": source_id,
-                "latest_chapter": latest_ch,
-                "updated_at": updated_at,
-                "status": "ongoing",
-                "type": m_type,
-            })
-        if items:
-            return items[:25]
-
-    # 2) بديل احتياطي عبر API الموقّع بـ VRF في حال عدم توفر صفحة /updated
-    params = {"page": "1", "sort": "chapter_updated_at:desc"}
-    params["vrf"] = mangafire_vrf("/titles", params)
-    url = f"{base_url}/api/titles?{urlencode(sorted(params.items()))}"
-    r = session.get(
-        url,
-        headers={
-            "Referer": f"{base_url}/",
-            "Accept": "application/json",
-            "X-Requested-With": "XMLHttpRequest",
-        },
-        timeout=20,
-    )
-    if r.status_code != 200:
-        print(f"[SKIP] {source_id}: HTTP {r.status_code}")
-        return []
-    data = r.json()
-    items = []
-    for obj in data.get("items") or []:
-        hid = (obj.get("hid") or "").strip()
-        title = (obj.get("title") or "").strip()
-        if not hid or not title:
-            continue
-        poster = obj.get("poster") or {}
-        cover = (poster.get("large") or poster.get("medium") or "").strip() or None
-        latest_obj = obj.get("latest_chapter") or obj.get("latestChapter") or ((obj.get("latest_chapters") or [None])[0])
-        latest_ch = str(latest_obj.get("number", "")) if isinstance(latest_obj, dict) else str(obj.get("latest_chapter_number", ""))
-        ts_raw = obj.get("chapter_updated_at") or obj.get("updated_at") or ""
-        updated_at = (
-            datetime.fromtimestamp(int(ts_raw), tz=timezone.utc).isoformat()
-            if isinstance(ts_raw, (int, float)) and ts_raw > 1_577_836_800
-            else str(ts_raw)
-        )
-        items.append({
-            "id": hid,
-            "title": title,
-            "cover": cover,
-            "source_id": source_id,
-            "latest_chapter": latest_ch,
-            "updated_at": updated_at,
-            "status": str(obj.get("status") or ""),
-            "type": str(obj.get("type") or "manga"),
-        })
-    return items[:25]
+def clean_chapter_rel_id(href: str) -> str:
+    path = re.sub(r"^https?://[^/]+", "", href.strip(), flags=re.I).split("?")[0].split("#")[0].strip("/")
+    for prefix in ("manga/", "series/", "webtoon/", "comic/", "comics/"):
+        if path.lower().startswith(prefix):
+            path = path[len(prefix):]
+            break
+    return path.strip("/")
 
 
-def parse_mangatek(html: str, base_url: str, source_id: str) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
-    items, seen = [], set()
-    for a in soup.select("a[href*='/manga/']"):
-        href = a.get("href") or ""
-        m = re.search(r"/manga/([^/?#]+)", href, re.I)
-        if not m:
-            continue
-        slug = m.group(1).strip()
-        if not slug or slug in seen:
-            continue
-        seen.add(slug)
-        img = a.find("img")
-        title = ((img.get("alt") if img else "") or a.get_text(" ", strip=True) or "").strip()
-        if not title or title in ("المزيد", "المانجا"):
-            continue
-        items.append({
-            "id": slug,
-            "title": title,
-            "cover": extract_img(base_url, a),
-            "source_id": source_id,
-            "latest_chapter": "",
-        })
-    return items[:25]
-
-
-def parse_madara(html: str, base_url: str, source_id: str) -> list[dict]:
+def parse_madara(html: str, base_url: str, source_id: str, now_ms: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     cards = soup.select(".page-item-detail, article.aqua-manga-card")
     items, seen = [], set()
-    for card in cards:
+
+    for idx, card in enumerate(cards):
         a = card.select_one(".post-title a, h3 a, a[href*='/manga/']")
         if not a or not a.get("href"):
             continue
@@ -213,12 +166,66 @@ def parse_madara(html: str, base_url: str, source_id: str) -> list[dict]:
         seen.add(slug)
 
         title = a.get_text(" ", strip=True) or (a.get("title") or "").strip() or unquote(slug).replace("-", " ")
-        ch_a = card.select_one(".list-chapter a, .chapter-item a, a[href*='chapter']")
-        latest_ch = ""
-        if ch_a:
-            nm = re.search(r"(\d+(?:\.\d+)?)", ch_a.get_text(" ", strip=True) or ch_a.get("href", ""))
-            if nm:
-                latest_ch = nm.group(1)
+        chapters = []
+        seen_ch = set()
+
+        for ch_row in card.select(".list-chapter .chapter-item, .aqua-manga-card__chapters li"):
+            ch_a = ch_row.select_one("a[href]")
+            if not ch_a:
+                continue
+            ch_href = (ch_a.get("href") or "").strip()
+            ch_txt = ch_a.get_text(" ", strip=True)
+            if is_locked_node(ch_row, ch_href, ch_txt):
+                continue
+
+            rel_id = clean_chapter_rel_id(ch_href)
+            if not rel_id or "/" not in rel_id:
+                continue
+            nm = re.search(r"(\d+(?:\.\d+)?)", ch_txt) or re.search(r"(\d+(?:\.\d+)?)", rel_id.rsplit("/", 1)[-1])
+            if not nm:
+                continue
+            ch_num = nm.group(1)
+            if ch_num in seen_ch:
+                continue
+            seen_ch.add(ch_num)
+
+            date_candidates = []
+            new_tag_a = ch_row.select_one(".c-new-tag a[title]")
+            if new_tag_a and new_tag_a.get("title"):
+                date_candidates.append(new_tag_a["title"].strip())
+            post_on_a = ch_row.select_one(".post-on a[title]")
+            if post_on_a and post_on_a.get("title"):
+                date_candidates.append(post_on_a["title"].strip())
+            time_el = ch_row.select_one("time[datetime]")
+            if time_el and time_el.get("datetime"):
+                date_candidates.append(time_el["datetime"].strip())
+            post_on = ch_row.select_one(".post-on, .chapter-release-date, .aqua-manga-card__date")
+            if post_on:
+                date_candidates.append(post_on.get_text(" ", strip=True))
+
+            ch_ts = 0
+            pub_label = ""
+            for cand in date_candidates:
+                if not cand:
+                    continue
+                parsed = parse_relative_ts_ms(cand, now_ms - idx * 500)
+                if parsed > 0:
+                    ch_ts = parsed
+                    pub_label = cand
+                    break
+            if not pub_label and date_candidates:
+                pub_label = date_candidates[0]
+
+            chapters.append({
+                "id": rel_id,
+                "chapter": ch_num,
+                "title": ch_txt or f"الفصل {ch_num}",
+                "publish_at": pub_label,
+                "added_timestamp_ms": ch_ts,
+            })
+
+        best_ts = max((c["added_timestamp_ms"] for c in chapters), default=0)
+        latest_ch = chapters[0]["chapter"] if chapters else ""
 
         items.append({
             "id": slug,
@@ -226,15 +233,18 @@ def parse_madara(html: str, base_url: str, source_id: str) -> list[dict]:
             "cover": extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": latest_ch,
+            "updated_at_ms": best_ts,
+            "latest_chapters": chapters[:3],
         })
     return items[:25]
 
 
-def parse_themesia(html: str, base_url: str, source_id: str) -> list[dict]:
+def parse_themesia(html: str, base_url: str, source_id: str, now_ms: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     cards = soup.select(".uta, .bs")
     items, seen = [], set()
-    for card in cards:
+
+    for idx, card in enumerate(cards):
         a = card.select_one("a[href*='/series/'], a[href*='/manga/'], a")
         if not a or not a.get("href"):
             continue
@@ -248,12 +258,44 @@ def parse_themesia(html: str, base_url: str, source_id: str) -> list[dict]:
 
         h = card.select_one("h3, h4, .tt")
         title = (h.get_text(" ", strip=True) if h else "") or (a.get("title") or "").strip() or unquote(slug).replace("-", " ")
-        ch_el = card.select_one(".luf li a, .epxs, .chapter")
-        latest_ch = ""
-        if ch_el:
-            nm = re.search(r"(\d+(?:\.\d+)?)", ch_el.get_text(" ", strip=True))
-            if nm:
-                latest_ch = nm.group(1)
+
+        chapters = []
+        seen_ch = set()
+        for li in card.select(".luf li"):
+            ch_a = li.select_one("a[href]")
+            if not ch_a:
+                continue
+            ch_href = (ch_a.get("href") or "").strip()
+            ch_txt = ch_a.get_text(" ", strip=True)
+            if is_locked_node(li, ch_href, ch_txt):
+                continue
+            rel_id = clean_chapter_rel_id(ch_href)
+            if not rel_id:
+                continue
+            nm = re.search(r"(\d+(?:\.\d+)?)", ch_txt) or re.search(r"(\d+(?:\.\d+)?)", rel_id.rsplit("/", 1)[-1])
+            if not nm:
+                continue
+            ch_num = nm.group(1)
+            if ch_num in seen_ch:
+                continue
+            seen_ch.add(ch_num)
+
+            time_el = li.select_one("span, time")
+            time_lbl = ""
+            if time_el:
+                time_lbl = (time_el.get("datetime") or time_el.get_text(" ", strip=True) or "").strip()
+            ch_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
+
+            chapters.append({
+                "id": rel_id,
+                "chapter": ch_num,
+                "title": ch_txt or f"الفصل {ch_num}",
+                "publish_at": time_lbl,
+                "added_timestamp_ms": ch_ts,
+            })
+
+        best_ts = max((c["added_timestamp_ms"] for c in chapters), default=0)
+        latest_ch = chapters[0]["chapter"] if chapters else ""
 
         items.append({
             "id": slug,
@@ -261,14 +303,16 @@ def parse_themesia(html: str, base_url: str, source_id: str) -> list[dict]:
             "cover": extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": latest_ch,
+            "updated_at_ms": best_ts,
+            "latest_chapters": chapters[:3],
         })
     return items[:25]
 
 
-def parse_mangatik(html: str, base_url: str, source_id: str) -> list[dict]:
+def parse_mangatik(html: str, base_url: str, source_id: str, now_ms: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     items, seen = [], set()
-    for card in soup.select("article.manga-card"):
+    for idx, card in enumerate(soup.select("article.manga-card")):
         a = card.select_one(".manga-title a, a[href*='/manga/']")
         if not a or not a.get("href"):
             continue
@@ -279,12 +323,38 @@ def parse_mangatik(html: str, base_url: str, source_id: str) -> list[dict]:
         if not slug or slug in seen:
             continue
         seen.add(slug)
+
+        time_el = card.select_one("time, .chapter-time, .manga-time")
+        time_lbl = ""
+        if time_el:
+            time_lbl = (time_el.get("datetime") or time_el.get("title") or time_el.get_text(" ", strip=True) or "").strip()
+        card_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
+
+        chapters = []
+        for ch_a in card.select("a[href*='/chapter'], a[href*='/manga/']"):
+            href = (ch_a.get("href") or "").strip()
+            if href.rstrip("/").endswith(f"/manga/{slug}"):
+                continue
+            rel_id = clean_chapter_rel_id(href)
+            nm = re.search(r"(\d+(?:\.\d+)?)", ch_a.get_text(" ", strip=True) or rel_id)
+            if rel_id and nm:
+                chapters.append({
+                    "id": rel_id,
+                    "chapter": nm.group(1),
+                    "title": ch_a.get_text(" ", strip=True) or f"الفصل {nm.group(1)}",
+                    "publish_at": time_lbl,
+                    "added_timestamp_ms": card_ts,
+                })
+                break
+
         items.append({
             "id": slug,
             "title": a.get_text(" ", strip=True) or slug.replace("-", " "),
             "cover": extract_img(base_url, card),
             "source_id": source_id,
-            "latest_chapter": "",
+            "latest_chapter": chapters[0]["chapter"] if chapters else "",
+            "updated_at_ms": card_ts,
+            "latest_chapters": chapters,
         })
     return items[:25]
 
@@ -292,21 +362,18 @@ def parse_mangatik(html: str, base_url: str, source_id: str) -> list[dict]:
 def fetch_source(session: requests.Session, src: dict) -> list[dict]:
     base = src["base"].rstrip("/")
     eng = src["engine"]
+    now_ms = int(time.time() * 1000)
     try:
-        if eng == "mangafire_vrf":
-            return fetch_mangafire(session, base, src["id"])
-        url = f"{base}/latest" if eng in ("mangatik", "mangatek") else f"{base}/"
+        url = f"{base}/latest" if eng == "mangatik" else f"{base}/"
         r = session.get(url, headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"}, timeout=20)
         if r.status_code != 200 or not r.text:
             print(f"[SKIP] {src['id']}: HTTP {r.status_code}")
             return []
-        if eng == "mangatek":
-            return parse_mangatek(r.text, base, src["id"])
         if eng == "madara":
-            return parse_madara(r.text, base, src["id"])
+            return parse_madara(r.text, base, src["id"], now_ms)
         if eng == "themesia":
-            return parse_themesia(r.text, base, src["id"])
-        return parse_mangatik(r.text, base, src["id"])
+            return parse_themesia(r.text, base, src["id"], now_ms)
+        return parse_mangatik(r.text, base, src["id"], now_ms)
     except Exception as e:
         print(f"[ERR] {src['id']}: {e}")
         return []
@@ -323,7 +390,8 @@ def main():
         t0 = time.time()
         items = fetch_source(session, src)
         ms = int((time.time() - t0) * 1000)
-        print(f"[SYNC] {src['id']}: {len(items)} items ({ms}ms)")
+        dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) > 1_577_836_800_000)
+        print(f"[SYNC] {src['id']}: {len(items)} items ({dated} dated) in {ms}ms")
         if items:
             entries.append({
                 "source_id": src["id"],
