@@ -13,7 +13,7 @@ API_KEY = os.environ.get("MANGAFLOW_API_KEY", "")
 # (تم استبعاد mangafire_en و mangatek ليعملا بالـ Fallback المحلي الصامت بأحدث الفصول الحقيقية)
 CF_SOURCES = [
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara"},
-    {"id": "olympustaff", "base": "https://olympustaff.com", "engine": "themesia"},
+    {"id": "olympustaff", "base": "https://fareeqx.com/", "engine": "themesia"},
     {"id": "3asq", "base": "https://3asq.online", "engine": "madara"},
     {"id": "linkmanga", "base": "https://link-manga.net", "engine": "madara"},
     {"id": "starz", "base": "https://starzmanga.com", "engine": "madara"},
