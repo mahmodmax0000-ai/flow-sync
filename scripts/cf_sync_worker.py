@@ -11,8 +11,10 @@ from curl_cffi import requests
 API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/api/v1/sources.php")
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "")
 PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "lekmanga").strip()
-SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "9.0"))
+SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "8.0"))
+CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "7.0"))
 MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "6"))
+PREFETCH_CHAPTERS_PER_SOURCE = int(os.environ.get("PREFETCH_CHAPTERS_PER_SOURCE", "8"))
 
 CF_SOURCES = [
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara"},
@@ -375,6 +377,67 @@ def parse_mangatik(html: str, base_url: str, source_id: str, now_ms: int) -> lis
     return items[:25]
 
 
+def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    selectors = (
+        "#readerarea img, .reading-content img, .chapter-images img, "
+        ".chapter-content img, .page-break img, article img, main img"
+        if engine != "mangatik"
+        else ".chapter-images img, .reader-images img, .manga-reader img, main img, article img"
+    )
+    urls: list[str] = []
+    seen: set[str] = set()
+    for img in soup.select(selectors):
+        for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "src"):
+            val = (img.get(attr) or "").strip()
+            if not val or val.lower().startswith("data:") or val.lower().endswith(".svg"):
+                continue
+            if re.search(r"logo|avatar|icon|emoji|loading|spinner|banner|ads", val, re.I):
+                continue
+            full = urljoin(base_url + "/", val.replace(" ", "%20"))
+            if full not in seen:
+                seen.add(full)
+                urls.append(full)
+            break
+    return urls
+
+
+def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
+    rel_id = (ch.get("id") or "").strip().strip("/")
+    manga_id = (item.get("id") or "").strip().strip("/")
+    if not rel_id or not manga_id:
+        return None
+    base = src["base"].rstrip("/")
+    eng = src["engine"]
+    ch_url = urljoin(base + "/", f"manga/{rel_id}/" if "/" not in rel_id else f"{rel_id}/")
+    session = requests.Session(impersonate="chrome")
+    try:
+        r = session.get(
+            ch_url,
+            headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"},
+            timeout=CHAPTER_TIMEOUT_SEC,
+        )
+        if r.status_code != 200 or not r.text:
+            return None
+        pages = extract_chapter_page_urls(r.text, base, eng)
+        if len(pages) < 2:
+            return None
+        return {
+            "source_id": src["id"],
+            "action": "pages",
+            "params": {"id": manga_id, "chapter_id": rel_id, "page": "1"},
+            "ttl_sec": 86400,
+            "data": {
+                "ok": True,
+                "pages": pages,
+                "count": len(pages),
+                "synced_by": "github_actions_prefetch",
+            },
+        }
+    except Exception:
+        return None
+
+
 def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
     t0 = time.time()
     base = src["base"].rstrip("/")
@@ -427,7 +490,6 @@ def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str)
                 continue
 
             if k in by_key:
-                # موجود في المصدر الأساسي: ندعمه بالفصول الأحدث والوقت الأحدث ونحتفظ بالمصدر الداعم كبديل
                 base_it = by_key[k]
                 base_it["support_sources"].append({
                     "source_id": sid,
@@ -454,7 +516,6 @@ def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str)
                 if int(sup.get("updated_at_ms") or 0) > int(base_it.get("updated_at_ms") or 0):
                     base_it["updated_at_ms"] = int(sup.get("updated_at_ms") or 0)
             else:
-                # غير موجود في المصدر الأساسي: يظهر ضمن الأعمال ونتتبع أحدث فصوله حسب الوقت
                 sup_copy = dict(sup)
                 sup_copy["is_primary"] = False
                 sup_copy["support_sources"] = []
@@ -482,6 +543,9 @@ def main():
             print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
     entries = []
+    prefetch_jobs: list[tuple[dict, dict, dict]] = []
+    src_map = {s["id"]: s for s in CF_SOURCES}
+
     for sid, items in results_by_source.items():
         if items:
             entries.append({
@@ -496,6 +560,22 @@ def main():
                     "synced_by": "github_actions_cf_worker",
                 },
             })
+            if sid in src_map and PREFETCH_CHAPTERS_PER_SOURCE > 0:
+                for it in items[:PREFETCH_CHAPTERS_PER_SOURCE]:
+                    chs = it.get("latest_chapters") or []
+                    if chs:
+                        prefetch_jobs.append((src_map[sid], it, chs[0]))
+
+    if prefetch_jobs:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            p_futures = [pool.submit(prefetch_chapter_entry, s_obj, m_obj, c_obj) for s_obj, m_obj, c_obj in prefetch_jobs]
+            prefetched = 0
+            for pf in as_completed(p_futures):
+                p_entry = pf.result()
+                if p_entry:
+                    entries.append(p_entry)
+                    prefetched += 1
+            print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} latest chapter page lists")
 
     merged_items = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID)
     if merged_items:
