@@ -1,16 +1,19 @@
+import hashlib
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from urllib.parse import urljoin, unquote
+from urllib.parse import unquote, urljoin
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/api/v1/sources.php")
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "")
+PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "lekmanga").strip()
+SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "9.0"))
+MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "6"))
 
-# المصادر المحمية بـ Cloudflare التي تنجح عبر بصمة Chrome TLS
-# (تم استبعاد mangafire_en و mangatek ليعملا بالـ Fallback المحلي الصامت بأحدث الفصول الحقيقية)
 CF_SOURCES = [
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara"},
     {"id": "olympustaff", "base": "https://fareeqx.com/", "engine": "themesia"},
@@ -48,7 +51,6 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
         return 0
     lower = raw.lower()
 
-    # 1. ISO-8601
     m_iso = re.search(r"(\d{4})-(\d{2})-(\d{2})(?:[Tt\s](\d{2}):(\d{2})(?::(\d{2}))?)?", raw)
     if m_iso:
         try:
@@ -64,7 +66,6 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
         except Exception:
             pass
 
-    # 2. تواريخ نصية (Nov 20, 2026 أو 20 نوفمبر 2026)
     norm_date = raw
     for ar_m, en_m in AR_MONTHS.items():
         if ar_m in norm_date:
@@ -80,7 +81,6 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
             except Exception:
                 pass
 
-    # 3. وقت نسبي عربي وإنجليزي
     m_num = re.search(r"(\d+)", lower)
     num = int(m_num.group(1)) if m_num else None
 
@@ -119,6 +119,22 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
     if age_ms is not None:
         return max(1, now_ms - age_ms)
     return 0
+
+
+def normalize_title_key(title: str) -> str:
+    t = (title or "").translate(ARABIC_DIGITS).lower()
+    t = re.sub(r"[\u064B-\u065F\u0670]", "", t)
+    t = re.sub(r"[^\w\s\u0600-\u06FF]", " ", t)
+    t = re.sub(r"\b(manga|manhwa|manhua|webtoon|comic|مانجا|مانهوا|مانها|الفصل|فصل)\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return hashlib.sha1(t.encode("utf-8")).hexdigest()[:12] if t else ""
+
+
+def parse_ch_float(ch_str: str | None) -> float:
+    if not ch_str:
+        return -1.0
+    m = re.search(r"(\d+(?:\.\d+)?)", str(ch_str).translate(ARABIC_DIGITS))
+    return float(m.group(1)) if m else -1.0
 
 
 def is_locked_node(node, href: str = "", text: str = "") -> bool:
@@ -190,12 +206,10 @@ def parse_madara(html: str, base_url: str, source_id: str, now_ms: int) -> list[
             seen_ch.add(ch_num)
 
             date_candidates = []
-            new_tag_a = ch_row.select_one(".c-new-tag a[title]")
-            if new_tag_a and new_tag_a.get("title"):
-                date_candidates.append(new_tag_a["title"].strip())
-            post_on_a = ch_row.select_one(".post-on a[title]")
-            if post_on_a and post_on_a.get("title"):
-                date_candidates.append(post_on_a["title"].strip())
+            for sel in (".c-new-tag a[title]", ".post-on a[title]"):
+                el = ch_row.select_one(sel)
+                if el and el.get("title"):
+                    date_candidates.append(el["title"].strip())
             time_el = ch_row.select_one("time[datetime]")
             if time_el and time_el.get("datetime"):
                 date_candidates.append(time_el["datetime"].strip())
@@ -222,6 +236,7 @@ def parse_madara(html: str, base_url: str, source_id: str, now_ms: int) -> list[
                 "title": ch_txt or f"الفصل {ch_num}",
                 "publish_at": pub_label,
                 "added_timestamp_ms": ch_ts,
+                "support_source_id": source_id,
             })
 
         best_ts = max((c["added_timestamp_ms"] for c in chapters), default=0)
@@ -230,6 +245,7 @@ def parse_madara(html: str, base_url: str, source_id: str, now_ms: int) -> list[
         items.append({
             "id": slug,
             "title": title,
+            "title_key": normalize_title_key(title),
             "cover": extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": latest_ch,
@@ -281,9 +297,7 @@ def parse_themesia(html: str, base_url: str, source_id: str, now_ms: int) -> lis
             seen_ch.add(ch_num)
 
             time_el = li.select_one("span, time")
-            time_lbl = ""
-            if time_el:
-                time_lbl = (time_el.get("datetime") or time_el.get_text(" ", strip=True) or "").strip()
+            time_lbl = (time_el.get("datetime") or time_el.get_text(" ", strip=True) or "").strip() if time_el else ""
             ch_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
 
             chapters.append({
@@ -292,6 +306,7 @@ def parse_themesia(html: str, base_url: str, source_id: str, now_ms: int) -> lis
                 "title": ch_txt or f"الفصل {ch_num}",
                 "publish_at": time_lbl,
                 "added_timestamp_ms": ch_ts,
+                "support_source_id": source_id,
             })
 
         best_ts = max((c["added_timestamp_ms"] for c in chapters), default=0)
@@ -300,6 +315,7 @@ def parse_themesia(html: str, base_url: str, source_id: str, now_ms: int) -> lis
         items.append({
             "id": slug,
             "title": title,
+            "title_key": normalize_title_key(title),
             "cover": extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": latest_ch,
@@ -325,9 +341,7 @@ def parse_mangatik(html: str, base_url: str, source_id: str, now_ms: int) -> lis
         seen.add(slug)
 
         time_el = card.select_one("time, .chapter-time, .manga-time")
-        time_lbl = ""
-        if time_el:
-            time_lbl = (time_el.get("datetime") or time_el.get("title") or time_el.get_text(" ", strip=True) or "").strip()
+        time_lbl = (time_el.get("datetime") or time_el.get("title") or time_el.get_text(" ", strip=True) or "").strip() if time_el else ""
         card_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
 
         chapters = []
@@ -344,12 +358,14 @@ def parse_mangatik(html: str, base_url: str, source_id: str, now_ms: int) -> lis
                     "title": ch_a.get_text(" ", strip=True) or f"الفصل {nm.group(1)}",
                     "publish_at": time_lbl,
                     "added_timestamp_ms": card_ts,
+                    "support_source_id": source_id,
                 })
                 break
 
         items.append({
             "id": slug,
             "title": a.get_text(" ", strip=True) or slug.replace("-", " "),
+            "title_key": normalize_title_key(a.get_text(" ", strip=True) or slug.replace("-", " ")),
             "cover": extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": chapters[0]["chapter"] if chapters else "",
@@ -359,59 +375,150 @@ def parse_mangatik(html: str, base_url: str, source_id: str, now_ms: int) -> lis
     return items[:25]
 
 
-def fetch_source(session: requests.Session, src: dict) -> list[dict]:
+def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
+    t0 = time.time()
     base = src["base"].rstrip("/")
     eng = src["engine"]
     now_ms = int(time.time() * 1000)
+    session = requests.Session(impersonate="chrome")
     try:
         url = f"{base}/latest" if eng == "mangatik" else f"{base}/"
-        r = session.get(url, headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"}, timeout=20)
+        r = session.get(
+            url,
+            headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"},
+            timeout=SOURCE_TIMEOUT_SEC,
+        )
+        ms = int((time.time() - t0) * 1000)
         if r.status_code != 200 or not r.text:
-            print(f"[SKIP] {src['id']}: HTTP {r.status_code}")
-            return []
+            print(f"[SKIP] {src['id']}: HTTP {r.status_code} ({ms}ms)")
+            return src["id"], [], ms
         if eng == "madara":
-            return parse_madara(r.text, base, src["id"], now_ms)
-        if eng == "themesia":
-            return parse_themesia(r.text, base, src["id"], now_ms)
-        return parse_mangatik(r.text, base, src["id"], now_ms)
+            parsed = parse_madara(r.text, base, src["id"], now_ms)
+        elif eng == "themesia":
+            parsed = parse_themesia(r.text, base, src["id"], now_ms)
+        else:
+            parsed = parse_mangatik(r.text, base, src["id"], now_ms)
+        return src["id"], parsed, ms
     except Exception as e:
-        print(f"[ERR] {src['id']}: {e}")
-        return []
+        ms = int((time.time() - t0) * 1000)
+        print(f"[ERR] {src['id']} ({ms}ms): {e}")
+        return src["id"], [], ms
+
+
+def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str) -> list[dict]:
+    primary_items = results_by_source.get(primary_id, [])
+    by_key: dict[str, dict] = {}
+
+    for it in primary_items:
+        k = it.get("title_key") or normalize_title_key(it["title"])
+        if not k:
+            continue
+        item_copy = dict(it)
+        item_copy["is_primary"] = True
+        item_copy["support_sources"] = []
+        by_key[k] = item_copy
+
+    for sid, items in results_by_source.items():
+        if sid == primary_id:
+            continue
+        for sup in items:
+            k = sup.get("title_key") or normalize_title_key(sup["title"])
+            if not k:
+                continue
+
+            if k in by_key:
+                # موجود في المصدر الأساسي: ندعمه بالفصول الأحدث والوقت الأحدث ونحتفظ بالمصدر الداعم كبديل
+                base_it = by_key[k]
+                base_it["support_sources"].append({
+                    "source_id": sid,
+                    "manga_id": sup["id"],
+                    "latest_chapter": sup.get("latest_chapter", ""),
+                    "updated_at_ms": sup.get("updated_at_ms", 0),
+                })
+
+                base_ch_num = parse_ch_float(base_it.get("latest_chapter"))
+                existing_ch_nums = {
+                    parse_ch_float(c.get("chapter"))
+                    for c in base_it.get("latest_chapters", [])
+                    if parse_ch_float(c.get("chapter")) >= 0
+                }
+
+                for sc in sup.get("latest_chapters", []):
+                    sc_num = parse_ch_float(sc.get("chapter"))
+                    if sc_num > base_ch_num and sc_num not in existing_ch_nums:
+                        base_it["latest_chapters"].insert(0, sc)
+                        existing_ch_nums.add(sc_num)
+                        base_it["latest_chapter"] = sc.get("chapter") or base_it["latest_chapter"]
+
+                base_it["latest_chapters"] = base_it["latest_chapters"][:5]
+                if int(sup.get("updated_at_ms") or 0) > int(base_it.get("updated_at_ms") or 0):
+                    base_it["updated_at_ms"] = int(sup.get("updated_at_ms") or 0)
+            else:
+                # غير موجود في المصدر الأساسي: يظهر ضمن الأعمال ونتتبع أحدث فصوله حسب الوقت
+                sup_copy = dict(sup)
+                sup_copy["is_primary"] = False
+                sup_copy["support_sources"] = []
+                by_key[k] = sup_copy
+
+    merged = list(by_key.values())
+    merged.sort(key=lambda x: int(x.get("updated_at_ms") or 0), reverse=True)
+    return merged[:40]
 
 
 def main():
     if not API_KEY:
         raise RuntimeError("Missing MANGAFLOW_API_KEY env var")
 
-    session = requests.Session(impersonate="chrome")
-    entries = []
+    results_by_source: dict[str, list[dict]] = {}
+    latency_by_source: dict[str, int] = {}
 
-    for src in CF_SOURCES:
-        t0 = time.time()
-        items = fetch_source(session, src)
-        ms = int((time.time() - t0) * 1000)
-        dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) > 1_577_836_800_000)
-        print(f"[SYNC] {src['id']}: {len(items)} items ({dated} dated) in {ms}ms")
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [pool.submit(fetch_source_worker, src) for src in CF_SOURCES]
+        for fut in as_completed(futures):
+            sid, items, ms = fut.result()
+            results_by_source[sid] = items
+            latency_by_source[sid] = ms
+            dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) > 1_577_836_800_000)
+            print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
+
+    entries = []
+    for sid, items in results_by_source.items():
         if items:
             entries.append({
-                "source_id": src["id"],
+                "source_id": sid,
                 "action": "feed",
                 "params": {"type": "latest", "page": "1"},
                 "ttl_sec": 3600,
                 "data": {
                     "ok": True,
-                    "latency_ms": ms,
+                    "latency_ms": latency_by_source.get(sid, 0),
                     "items": items,
                     "synced_by": "github_actions_cf_worker",
                 },
             })
 
+    merged_items = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID)
+    if merged_items:
+        entries.append({
+            "source_id": PRIMARY_SOURCE_ID,
+            "action": "feed",
+            "params": {"type": "merged_latest", "page": "1"},
+            "ttl_sec": 1800,
+            "data": {
+                "ok": True,
+                "primary_source": PRIMARY_SOURCE_ID,
+                "items": merged_items,
+                "synced_by": "github_actions_cf_worker_merged",
+            },
+        })
+
     if not entries:
         print("No entries collected.")
         return
 
+    poster = requests.Session(impersonate="chrome")
     ingest_url = f"{API_ENDPOINT}?key={API_KEY}&action=ingest"
-    resp = session.post(
+    resp = poster.post(
         ingest_url,
         headers={"X-MangaFlow-Key": API_KEY, "Content-Type": "application/json"},
         json={"entries": entries},
