@@ -44,8 +44,11 @@ CF_BLOCK_SIGNATURES = (
     "error 1020", "error 1015", "you have been blocked",
     "challenge-platform", "403 forbidden"
 )
+# فلتر دقيق يمنع أيقونات new.gif / hot.gif والقوالب بدون رفض روابط wp-content/uploads/
 BAD_IMG_PATTERNS = re.compile(
-    r"logo|avatar|icon|emoji|loading|spinner|banner|ads|dflazy|blank\.gif|spacer|1x1|favicon",
+    r"(?:blank|loading|loader|spinner|spacer|new|hot|1x1)\.gif"
+    r"|dflazy|favicon|cropped-icon|site[-_]?logo|emoji"
+    r"|/themes/[^/]+/images/|/ads/|/banners?/|/avatars?/|/logos?/",
     re.I,
 )
 AR_MONTHS = {
@@ -93,10 +96,22 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
     for ar_m, en_m in AR_MONTHS.items():
         if ar_m in norm_date:
             norm_date = norm_date.replace(ar_m, en_m)
-    if re.search(r"\d{4}", norm_date) and 8 <= len(norm_date) <= 32:
-        for fmt in ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
+    norm_date = re.sub(r"\s+", " ", norm_date).strip()
+
+    # استخراج جزء التاريخ فقط لتجاهل عدد المشاهدات الملتصق مثل "3 December, 2026 122,060"
+    m_date = re.search(
+        r"(\d{1,2}\s+[A-Za-z]+,?\s+\d{4}|[A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        norm_date,
+    )
+    if m_date:
+        date_only = m_date.group(1).strip()
+        for fmt in (
+            "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y",
+            "%d %B, %Y", "%d %b, %Y", "%d %B %Y", "%d %b %Y",
+            "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y",
+        ):
             try:
-                dt = datetime.strptime(norm_date, fmt).replace(tzinfo=timezone.utc)
+                dt = datetime.strptime(date_only, fmt).replace(tzinfo=timezone.utc)
                 ts = int(dt.timestamp() * 1000)
                 if ts > now_ms - 3_600_000:
                     return now_ms - (6 * 3_600_000)
@@ -188,13 +203,33 @@ def is_valid_img_url(url: str | None) -> bool:
     return True
 
 
+def _pick_srcset_url(srcset: str) -> str:
+    for part in srcset.split(","):
+        tokens = part.strip().split()
+        if tokens and tokens[0] and not tokens[0].lower().startswith("data:"):
+            return tokens[0].strip()
+    return ""
+
+
 def extract_img(base_url: str, card) -> str | None:
     if not card:
         return None
-    imgs = [card] if getattr(card, "name", "") == "img" else card.find_all("img")
+    if getattr(card, "name", "") == "img":
+        imgs = [card]
+    else:
+        # الأولوية لصورة الغلاف الأساسية داخل حاوية الـ thumb قبل أي أيقونات أخرى في الكارت
+        primary = card.select(".item-thumb img, .tab-thumb img, .summary_image img, .thumb img, .imgu img, .manga-poster img")
+        rest = card.find_all("img")
+        seen_ids = {id(x) for x in primary}
+        imgs = primary + [x for x in rest if id(x) not in seen_ids]
+
     for img in imgs:
-        for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "data-litespeed-src", "src"):
+        for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "data-litespeed-src", "data-srcset", "srcset", "src"):
             val = (img.get(attr) or "").strip()
+            if not val:
+                continue
+            if attr in ("srcset", "data-srcset"):
+                val = _pick_srcset_url(val)
             if not val or val.lower().startswith("data:") or val.lower().endswith(".svg"):
                 continue
             full = urljoin(base_url + "/", val.replace(" ", "%20"))
@@ -430,7 +465,7 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
 
 
 def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str]:
-    # 1. مصفوفات الصور داخل JavaScript (ts_reader / chapter_preloaded_images في Themesia وغيرها)
+    # 1. مصفوفات الصور داخل JavaScript (ts_reader / chapter_preloaded_images)
     js_urls: list[str] = []
     seen_js: set[str] = set()
     for block in re.findall(r'(?:"images"\s*:\s*|chapter_preloaded_images\s*=\s*)\[([^\]]{10,400000})\]', html, re.I):
@@ -707,7 +742,6 @@ def prefetch_detail_entry(src: dict, item: dict) -> dict | None:
         return None
 
     ms = int((time.time() - t0) * 1000)
-    # مطابقة 100% لبنية engines_extra.php (كائن detail متداخل + chapters في الجذر)
     return {
         "source_id": src["id"],
         "action": "detail",
