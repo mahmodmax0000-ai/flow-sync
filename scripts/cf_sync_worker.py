@@ -13,8 +13,10 @@ API_KEY = os.environ.get("MANGAFLOW_API_KEY", "")
 PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "lekmanga").strip()
 SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "8.0"))
 CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "7.0"))
+DETAIL_TIMEOUT_SEC = float(os.environ.get("DETAIL_TIMEOUT_SEC", "9.0"))
 MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "6"))
 PREFETCH_CHAPTERS_PER_SOURCE = int(os.environ.get("PREFETCH_CHAPTERS_PER_SOURCE", "8"))
+PREFETCH_DETAILS_PER_SOURCE = int(os.environ.get("PREFETCH_DETAILS_PER_SOURCE", "15"))
 
 CF_SOURCES = [
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara"},
@@ -147,7 +149,9 @@ def is_locked_node(node, href: str = "", text: str = "") -> bool:
 
 
 def extract_img(base_url: str, card) -> str | None:
-    img = card.find("img")
+    if not card:
+        return None
+    img = card if getattr(card, "name", "") == "img" else card.find("img")
     if not img:
         return None
     for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "src"):
@@ -402,6 +406,243 @@ def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str
     return urls
 
 
+def extract_detail_metadata(
+    soup: BeautifulSoup,
+    base_url: str,
+    fallback_title: str,
+    fallback_cover: str | None,
+) -> tuple[str, str | None, str, str, list[str]]:
+    title_el = soup.select_one(".post-title h1, .entry-title, h1.manga-title, h1")
+    title = title_el.get_text(" ", strip=True) if title_el else ""
+    title = title or fallback_title
+
+    cover_box = soup.select_one(".summary_image, .thumbook .thumb, .manga-cover, .seriestucontl .thumb")
+    cover = extract_img(base_url, cover_box) or fallback_cover
+
+    desc_el = soup.select_one(
+        ".summary__content, .description-summary, .entry-content[itemprop='description'], .manga-description, .sinopsis"
+    )
+    desc = desc_el.get_text(" ", strip=True) if desc_el else ""
+
+    status = ""
+    for item in soup.select(".post-status .post-content_item, .tsinfo .imptdt"):
+        txt = item.get_text(" ", strip=True)
+        if any(k in txt.lower() for k in ("status", "الحالة", "حالة")):
+            status = re.sub(r"^(?:status|الحالة|حالة)\s*[:\-]?\s*", "", txt, flags=re.I).strip()
+            break
+
+    genres: list[str] = []
+    seen_g: set[str] = set()
+    for g_el in soup.select(".genres-content a, .mgen a, .manga-genres a"):
+        g_txt = g_el.get_text(" ", strip=True)
+        if g_txt and g_txt.lower() not in seen_g:
+            seen_g.add(g_txt.lower())
+            genres.append(g_txt)
+
+    return title, cover, desc, status, genres
+
+
+def parse_chapter_rows_from_soup(
+    soup: BeautifulSoup,
+    selectors: str,
+    source_id: str,
+    now_ms: int,
+    manga_id: str = "",
+) -> list[dict]:
+    chapters: list[dict] = []
+    seen_ch: set[str] = set()
+
+    for idx, row in enumerate(soup.select(selectors)):
+        ch_a = row if getattr(row, "name", "") == "a" else row.select_one("a[href]")
+        if not ch_a:
+            continue
+        ch_href = (ch_a.get("href") or "").strip()
+        ch_txt = ch_a.get_text(" ", strip=True)
+        if is_locked_node(row, ch_href, ch_txt):
+            continue
+
+        rel_id = clean_chapter_rel_id(ch_href)
+        if not rel_id or rel_id in seen_ch:
+            continue
+        if manga_id and rel_id.rstrip("/") == manga_id.rstrip("/"):
+            continue
+
+        num_node = row.select_one(".chapternum, .epl-num") if getattr(row, "name", "") != "a" else None
+        num_source = num_node.get_text(" ", strip=True) if num_node else ch_txt
+        nm = (
+            re.search(r"(?:الفصل|فصل|chapter|ch\.?)\s*(\d+(?:\.\d+)?)", num_source.translate(ARABIC_DIGITS), re.I)
+            or re.search(r"(\d+(?:\.\d+)?)", num_source.translate(ARABIC_DIGITS))
+            or re.search(r"(\d+(?:\.\d+)?)", rel_id.rsplit("/", 1)[-1].translate(ARABIC_DIGITS))
+        )
+        ch_num = nm.group(1) if nm else str(idx + 1)
+
+        seen_ch.add(rel_id)
+
+        date_el = (
+            row.select_one(".chapter-release-date i, .chapter-release-date, .chapterdate, .epl-date, time")
+            if getattr(row, "name", "") != "a"
+            else None
+        )
+        pub_label = ""
+        if date_el:
+            pub_label = (date_el.get("datetime") or date_el.get("title") or date_el.get_text(" ", strip=True) or "").strip()
+        ch_ts = parse_relative_ts_ms(pub_label, now_ms - idx * 200)
+
+        chapters.append({
+            "id": rel_id,
+            "chapter": ch_num,
+            "title": ch_txt or f"الفصل {ch_num}",
+            "publish_at": pub_label,
+            "added_timestamp_ms": ch_ts,
+            "support_source_id": source_id,
+        })
+
+    return chapters
+
+
+def fetch_all_madara_chapters(
+    session,
+    base: str,
+    manga_url: str,
+    soup: BeautifulSoup,
+    source_id: str,
+    now_ms: int,
+    manga_id: str,
+) -> list[dict]:
+    madara_selectors = "li.wp-manga-chapter, .version-chap li, .listing-chapters_wrap li"
+    ajax_headers = {
+        "Referer": manga_url,
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+    }
+
+    # 1. طلب Madara القياسي: POST <manga_url>/ajax/chapters/
+    try:
+        r_ajax = session.post(
+            manga_url.rstrip("/") + "/ajax/chapters/",
+            headers=ajax_headers,
+            timeout=DETAIL_TIMEOUT_SEC,
+        )
+        if r_ajax.status_code == 200 and r_ajax.text and ("wp-manga-chapter" in r_ajax.text or "<li" in r_ajax.text):
+            ajax_soup = BeautifulSoup(r_ajax.text, "html.parser")
+            chs = parse_chapter_rows_from_soup(ajax_soup, madara_selectors, source_id, now_ms, manga_id)
+            if chs:
+                return chs
+    except Exception:
+        pass
+
+    # 2. مسار Madara البديل عبر admin-ajax.php باستخدام data-id
+    holder = soup.select_one("#manga-chapters-holder[data-id], .rating-post-id[value], input[name='post_id'][value]")
+    post_id = ""
+    if holder:
+        post_id = (holder.get("data-id") or holder.get("value") or "").strip()
+    if post_id:
+        try:
+            r_wp = session.post(
+                f"{base}/wp-admin/admin-ajax.php",
+                headers=ajax_headers,
+                data={"action": "manga_get_chapters", "manga": post_id},
+                timeout=DETAIL_TIMEOUT_SEC,
+            )
+            if r_wp.status_code == 200 and r_wp.text and ("wp-manga-chapter" in r_wp.text or "<li" in r_wp.text):
+                wp_soup = BeautifulSoup(r_wp.text, "html.parser")
+                chs = parse_chapter_rows_from_soup(wp_soup, madara_selectors, source_id, now_ms, manga_id)
+                if chs:
+                    return chs
+        except Exception:
+            pass
+
+    # 3. استخراج الفصول مباشرة من HTML الصفحة كخيار أخير
+    return parse_chapter_rows_from_soup(soup, madara_selectors, source_id, now_ms, manga_id)
+
+
+def prefetch_detail_entry(src: dict, item: dict) -> dict | None:
+    manga_id = (item.get("id") or "").strip().strip("/")
+    if not manga_id:
+        return None
+
+    t0 = time.time()
+    base = src["base"].rstrip("/")
+    eng = src["engine"]
+    now_ms = int(t0 * 1000)
+
+    candidate_urls = (
+        [f"{base}/series/{manga_id}/", f"{base}/manga/{manga_id}/"]
+        if eng == "themesia"
+        else [f"{base}/manga/{manga_id}/"]
+    )
+
+    session = requests.Session(impersonate="chrome")
+    html_text = ""
+    final_manga_url = candidate_urls[0]
+
+    for cand_url in candidate_urls:
+        try:
+            r = session.get(
+                cand_url,
+                headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"},
+                timeout=DETAIL_TIMEOUT_SEC,
+            )
+            if r.status_code == 200 and r.text and "Just a moment" not in r.text[:2000]:
+                html_text = r.text
+                final_manga_url = str(getattr(r, "url", cand_url) or cand_url)
+                break
+        except Exception:
+            continue
+
+    if not html_text:
+        return None
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    title, cover, desc, status, genres = extract_detail_metadata(
+        soup, base, str(item.get("title") or manga_id), item.get("cover")
+    )
+
+    if eng == "madara":
+        chapters = fetch_all_madara_chapters(session, base, final_manga_url, soup, src["id"], now_ms, manga_id)
+    elif eng == "themesia":
+        chapters = parse_chapter_rows_from_soup(
+            soup,
+            "#chapterlist li, .eplister li, ul.clstyle li, .bxcl li",
+            src["id"],
+            now_ms,
+            manga_id,
+        )
+    else:
+        chapters = parse_chapter_rows_from_soup(
+            soup,
+            ".chapter-list a, .chapters-list a, a[href*='/chapter'], a[href*='/manga/']",
+            src["id"],
+            now_ms,
+            manga_id,
+        )
+
+    if not chapters:
+        return None
+
+    ms = int((time.time() - t0) * 1000)
+    return {
+        "source_id": src["id"],
+        "action": "detail",
+        "params": {"id": manga_id},
+        "ttl_sec": 7200,
+        "data": {
+            "ok": True,
+            "source_id": src["id"],
+            "id": manga_id,
+            "title": title,
+            "cover": cover,
+            "description": desc,
+            "status": status,
+            "genres": genres,
+            "chapters": chapters,
+            "count": len(chapters),
+            "latency_ms": ms,
+            "synced_by": "github_actions_detail_prefetch",
+        },
+    }
+
+
 def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
     rel_id = (ch.get("id") or "").strip().strip("/")
     manga_id = (item.get("id") or "").strip().strip("/")
@@ -526,6 +767,23 @@ def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str)
     return merged[:40]
 
 
+def post_ingest_batches(poster, ingest_url: str, api_key: str, entries: list[dict], batch_size: int = 35) -> None:
+    total_batches = (len(entries) + batch_size - 1) // batch_size
+    for idx in range(0, len(entries), batch_size):
+        batch = entries[idx : idx + batch_size]
+        batch_num = (idx // batch_size) + 1
+        try:
+            resp = poster.post(
+                ingest_url,
+                headers={"X-MangaFlow-Key": api_key, "Content-Type": "application/json"},
+                json={"entries": batch},
+                timeout=30,
+            )
+            print(f"[INGEST {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text}")
+        except Exception as e:
+            print(f"[INGEST {batch_num}/{total_batches}] ERR: {e}")
+
+
 def main():
     if not API_KEY:
         raise RuntimeError("Missing MANGAFLOW_API_KEY env var")
@@ -542,7 +800,8 @@ def main():
             dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) > 1_577_836_800_000)
             print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
-    entries = []
+    entries: list[dict] = []
+    detail_jobs: list[tuple[dict, dict]] = []
     prefetch_jobs: list[tuple[dict, dict, dict]] = []
     src_map = {s["id"]: s for s in CF_SOURCES}
 
@@ -560,12 +819,29 @@ def main():
                     "synced_by": "github_actions_cf_worker",
                 },
             })
-            if sid in src_map and PREFETCH_CHAPTERS_PER_SOURCE > 0:
-                for it in items[:PREFETCH_CHAPTERS_PER_SOURCE]:
-                    chs = it.get("latest_chapters") or []
-                    if chs:
-                        prefetch_jobs.append((src_map[sid], it, chs[0]))
+            if sid in src_map:
+                if PREFETCH_DETAILS_PER_SOURCE > 0:
+                    for it in items[:PREFETCH_DETAILS_PER_SOURCE]:
+                        detail_jobs.append((src_map[sid], it))
+                if PREFETCH_CHAPTERS_PER_SOURCE > 0:
+                    for it in items[:PREFETCH_CHAPTERS_PER_SOURCE]:
+                        chs = it.get("latest_chapters") or []
+                        if chs:
+                            prefetch_jobs.append((src_map[sid], it, chs[0]))
 
+    # 1. سحب وتخزين تفاصيل الأعمال وقائمة الفصول الكاملة (action=detail)
+    if detail_jobs:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            d_futures = [pool.submit(prefetch_detail_entry, s_obj, m_obj) for s_obj, m_obj in detail_jobs]
+            details_ok = 0
+            for df in as_completed(d_futures):
+                d_entry = df.result()
+                if d_entry:
+                    entries.append(d_entry)
+                    details_ok += 1
+            print(f"[DETAILS] Cached {details_ok}/{len(detail_jobs)} full manga chapter lists")
+
+    # 2. سحب وتخزين صور أحدث الفصول (action=pages)
     if prefetch_jobs:
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             p_futures = [pool.submit(prefetch_chapter_entry, s_obj, m_obj, c_obj) for s_obj, m_obj, c_obj in prefetch_jobs]
@@ -598,13 +874,7 @@ def main():
 
     poster = requests.Session(impersonate="chrome")
     ingest_url = f"{API_ENDPOINT}?key={API_KEY}&action=ingest"
-    resp = poster.post(
-        ingest_url,
-        headers={"X-MangaFlow-Key": API_KEY, "Content-Type": "application/json"},
-        json={"entries": entries},
-        timeout=25,
-    )
-    print(f"[INGEST] HTTP {resp.status_code}: {resp.text}")
+    post_ingest_batches(poster, ingest_url, API_KEY, entries, batch_size=35)
 
 
 if __name__ == "__main__":
