@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -15,14 +16,14 @@ PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip()
 SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "8.0"))
 CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "7.0"))
 DETAIL_TIMEOUT_SEC = float(os.environ.get("DETAIL_TIMEOUT_SEC", "9.0"))
-MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "8"))
+MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "12"))
 
 # إعدادات الكاش والتوسّع: أولوية كاملة للأعمال العربية فقط
 PREFETCH_DETAILS_AR = int(os.environ.get("PREFETCH_DETAILS_AR", "25"))
 PREFETCH_DETAILS_EN = int(os.environ.get("PREFETCH_DETAILS_EN", "6"))
-PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "10"))
+PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "15"))
 PREFETCH_CHAPTERS_EN = int(os.environ.get("PREFETCH_CHAPTERS_EN", "3"))
-WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "15"))
+WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "25"))
 AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "4"))
 
 DETAIL_TTL_AR_SEC = 86400  # 24 ساعة للأعمال العربية
@@ -69,6 +70,16 @@ AR_MONTHS = {
     "سبتمبر": "September", "أكتوبر": "October", "اكتوبر": "October",
     "نوفمبر": "November", "ديسمبر": "December", "،": ",",
 }
+
+_THREAD_LOCAL = threading.local()
+
+
+def get_thread_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session(impersonate="chrome")
+        _THREAD_LOCAL.session = sess
+    return sess
 
 
 def is_cf_blocked(html: str, title: str = "") -> bool:
@@ -692,7 +703,7 @@ def prefetch_detail_entry(src: dict, item: dict) -> dict | None:
         else [f"{base}/manga/{manga_id}/", f"{base}/series/{manga_id}/"]
     )
 
-    session = requests.Session(impersonate="chrome")
+    session = get_thread_session()
     html_text = ""
     final_manga_url = candidate_urls[0]
 
@@ -803,7 +814,7 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
             f"{base}/{clean_rel}/",
         ]
 
-    session = requests.Session(impersonate="chrome")
+    session = get_thread_session()
     for ch_url in candidate_urls:
         try:
             r = session.get(
@@ -838,7 +849,7 @@ def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
     eng = src["engine"]
     lang = src.get("lang") or ("en" if src["id"].endswith("_en") else "ar")
     now_ms = int(time.time() * 1000)
-    session = requests.Session(impersonate="chrome")
+    session = get_thread_session()
     try:
         url = f"{base}/latest" if eng == "mangatik" else f"{base}/"
         r = session.get(
@@ -868,7 +879,7 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
     base = src["base"].rstrip("/")
     eng = src["engine"]
     now_ms = int(time.time() * 1000)
-    session = requests.Session(impersonate="chrome")
+    session = get_thread_session()
 
     if eng == "madara":
         urls = [f"{base}/manga/page/{page_num}/?m_orderby=views", f"{base}/page/{page_num}/"]
@@ -900,7 +911,7 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
 
 
 def fetch_ar_warm_queue(poster, api_key: str, limit: int) -> list[dict]:
-    """جلب قائمة الأعمال العربية اللي بحث عنها المستخدمون لتسخين تفاصيلها في الكاش"""
+    """جلب قائمة الأعمال العربية المطلوبة في البحث أو التي فشلت بـ Cloudflare لتسخين تفاصيلها"""
     if limit <= 0:
         return []
     try:
@@ -996,6 +1007,17 @@ def post_ingest_batches(poster, ingest_url: str, api_key: str, entries: list[dic
             print(f"[INGEST {batch_num}/{total_batches}] ERR: {e}")
 
 
+def warm_home_feeds(poster, api_key: str) -> None:
+    """إعادة تسخين كاش home_feed (عربي وإنجليزي) فور انتهاء الـ ingest ليكون جاهزاً لأول مستخدم"""
+    for lang in ("ar", "en"):
+        try:
+            url = f"{API_ENDPOINT}?key={api_key}&action=home_feed&lang={lang}&refresh=1"
+            r = poster.get(url, headers={"X-MangaFlow-Key": api_key}, timeout=15)
+            print(f"[WARM_HOME] lang={lang} HTTP {r.status_code}")
+        except Exception as e:
+            print(f"[WARM_HOME] lang={lang} ERR: {e}")
+
+
 def main():
     if not API_KEY:
         raise RuntimeError("Missing MANGAFLOW_API_KEY env var")
@@ -1079,7 +1101,7 @@ def main():
             if is_ar and it.get("id"):
                 ar_priority_chapters_set.add((sid, str(it["id"]).strip().strip("/")))
 
-    # 3. إضافة الأعمال العربية المطلوبة في البحث من طابور warm_queue
+    # 3. إضافة الأعمال العربية المطلوبة في البحث أو الفاشلة بـ CF من طابور warm_queue
     warm_items = fetch_ar_warm_queue(poster, API_KEY, WARM_QUEUE_LIMIT)
     warm_added = 0
     for wi in warm_items:
@@ -1180,6 +1202,7 @@ def main():
 
     ingest_url = f"{API_ENDPOINT}?key={API_KEY}&action=ingest"
     post_ingest_batches(poster, ingest_url, API_KEY, entries, batch_size=25)
+    warm_home_feeds(poster, API_KEY)
 
 
 if __name__ == "__main__":
