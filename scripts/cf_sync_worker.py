@@ -10,7 +10,7 @@ from curl_cffi import requests
 
 API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/api/v1/sources.php")
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "")
-PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "lekmanga").strip()
+PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip()
 
 SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "8.0"))
 CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "7.0"))
@@ -30,11 +30,11 @@ DETAIL_TTL_EN_SEC = 7200   # ساعتان للأعمال الإنجليزية
 PAGES_TTL_SEC = 86400      # 24 ساعة لروابط صفحات الفصول
 
 CF_SOURCES = [
+    {"id": "starz", "base": "https://starzmanga.org", "engine": "madara", "lang": "ar"},
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara", "lang": "ar"},
     {"id": "olympustaff", "base": "https://fareeqx.com", "engine": "themesia", "lang": "ar"},
     {"id": "3asq", "base": "https://3asq.online", "engine": "madara", "lang": "ar"},
     {"id": "linkmanga", "base": "https://link-manga.net", "engine": "madara", "lang": "ar"},
-    {"id": "starz", "base": "https://starzmanga.com", "engine": "madara", "lang": "ar"},
     {"id": "mangatik", "base": "https://mangatik.com", "engine": "mangatik", "lang": "ar"},
     {"id": "aquamanga_en", "base": "https://aquamanga.io", "engine": "madara", "lang": "en"},
     {"id": "mangaeclipse_en", "base": "https://mangaeclipse.com", "engine": "madara", "lang": "en"},
