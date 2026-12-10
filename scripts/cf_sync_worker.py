@@ -30,6 +30,9 @@ DETAIL_TTL_AR_SEC = 86400  # 24 ساعة للأعمال العربية
 DETAIL_TTL_EN_SEC = 7200   # ساعتان للأعمال الإنجليزية
 PAGES_TTL_SEC = 86400      # 24 ساعة لروابط صفحات الفصول
 
+MIN_VALID_TS_MS = 1_577_836_800_000  # 2020-01-01T00:00:00Z
+MAX_FUTURE_SKEW_MS = 36 * 3_600_000
+
 CF_SOURCES = [
     {"id": "starz", "base": "https://starzmanga.org", "engine": "madara", "lang": "ar"},
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara", "lang": "ar"},
@@ -56,6 +59,13 @@ CF_BLOCK_SIGNATURES = (
     "error 1020", "error 1015", "you have been blocked",
     "challenge-platform", "403 forbidden"
 )
+BADGE_TITLES = {
+    "hot", "new", "up", "end", "top", "raw", "vip", "pro", "best",
+    "manhwa", "manga", "manhua", "webtoon", "comic", "novel",
+    "جديد", "حصري", "حار", "مكتمل", "مستمر", "مانهوا", "مانجا", "مانها",
+}
+BADGE_CLASS_MARKERS = ("badge", "c-new-tag", "manga-title-badges", "new-tag", "hot-tag", "status-tag")
+
 # فلتر دقيق يمنع أيقونات new.gif / hot.gif والقوالب بدون رفض روابط wp-content/uploads/
 BAD_IMG_PATTERNS = re.compile(
     r"(?:blank|loading|loader|spinner|spacer|new|hot|1x1)\.gif"
@@ -70,6 +80,19 @@ AR_MONTHS = {
     "سبتمبر": "September", "أكتوبر": "October", "اكتوبر": "October",
     "نوفمبر": "November", "ديسمبر": "December", "،": ",",
 }
+AR_MONTH_REGEX = "|".join(re.escape(k) for k in AR_MONTHS if k != "،")
+TRAILING_VIEWS_REL_RE = re.compile(
+    r"((?:ثانية|ثانيتين|ثوانٍ|ثواني|دقيقة|دقيقتين|دقائق|دقايق|ساعة|ساعتين|ساعات|يوم|يومين|أيام|ايام|"
+    r"أسبوع|اسبوع|أسبوعين|اسبوعين|أسابيع|اسابيع|شهر|شهرين|أشهر|اشهر|شهور|سنة|سنه|سنتين|سنوات|عام|عامين|"
+    r"أمس|امس|البارح|اليوم|الآن|الان|ago|yesterday|today|just now))\s+\d[\d,\.]*$",
+    re.I,
+)
+CALENDAR_DATE_EXTRACT_RE = re.compile(
+    rf"(\d{{1,2}}\s+(?:{AR_MONTH_REGEX}|[A-Za-z]+)[،,]?\s+\d{{4}}"
+    rf"|(?:{AR_MONTH_REGEX}|[A-Za-z]+)\s+\d{{1,2}}[،,]?\s+\d{{4}}"
+    rf"|\d{{1,2}}[/-]\d{{1,2}}[/-]\d{{4}})",
+    re.I,
+)
 
 _THREAD_LOCAL = threading.local()
 
@@ -87,18 +110,98 @@ def is_cf_blocked(html: str, title: str = "") -> bool:
     return any(sig in blob for sig in CF_BLOCK_SIGNATURES)
 
 
+def is_badge_title(title: str | None) -> bool:
+    if not title:
+        return True
+    clean = re.sub(r"[^\w\u0600-\u06FF]+", "", title.strip()).lower()
+    return len(clean) <= 1 or clean in BADGE_TITLES
+
+
+def title_from_slug(slug: str) -> str:
+    s = re.sub(r"^r\d+-", "", unquote((slug or "").strip()), flags=re.I)
+    s = re.sub(r"[-_]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.title() if s else slug
+
+
+def get_text_without_badges(el) -> str:
+    if not el:
+        return ""
+    parts: list[str] = []
+    for node in el.descendants:
+        if isinstance(node, str):
+            cur = getattr(node, "parent", None)
+            skip = False
+            while cur is not None and cur is not el:
+                classes = " ".join(cur.get("class") or []).lower()
+                if any(mk in classes for mk in BADGE_CLASS_MARKERS):
+                    skip = True
+                    break
+                cur = getattr(cur, "parent", None)
+            if not skip:
+                txt = node.strip()
+                if txt:
+                    parts.append(txt)
+    return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+
+def extract_clean_title(card, title_el, link_el, slug: str) -> str:
+    candidates: list[str] = []
+    if title_el is not None:
+        candidates.append(get_text_without_badges(title_el))
+        if title_el.get("title"):
+            candidates.append(str(title_el.get("title")).strip())
+    if link_el is not None and link_el is not title_el:
+        if link_el.get("title"):
+            candidates.append(str(link_el.get("title")).strip())
+        candidates.append(get_text_without_badges(link_el))
+    if card is not None:
+        img = card.select_one("img[alt]")
+        if img and img.get("alt"):
+            candidates.append(str(img.get("alt")).strip())
+
+    for cand in candidates:
+        cleaned = re.sub(r"\s+", " ", (cand or "")).strip()
+        if cleaned and not is_badge_title(cleaned) and not is_cf_blocked("", cleaned):
+            return cleaned
+    return title_from_slug(slug)
+
+
 def format_chapter_fallback_title(ch_num: str, lang: str) -> str:
     return f"Chapter {ch_num}" if lang == "en" else f"الفصل {ch_num}"
+
+
+def clean_date_label(label: str | None) -> str:
+    if not label:
+        return ""
+    s = re.sub(r"\s+", " ", label.strip())
+    if not s or is_badge_title(s):
+        return ""
+    # إزالة أرقام المشاهدات الملتصقة بنهاية التواريخ النسبية مثل "منذ يومين 1,380"
+    s = TRAILING_VIEWS_REL_RE.sub(r"\1", s).strip()
+    # إذا كان يحتوي على تاريخ تقويمي مع رقم مشاهدات في النهاية مثل "6 ديسمبر، 2026 76"
+    m_cal = CALENDAR_DATE_EXTRACT_RE.search(s.translate(ARABIC_DIGITS))
+    if m_cal:
+        m_orig = CALENDAR_DATE_EXTRACT_RE.search(s)
+        if m_orig:
+            return m_orig.group(1).strip()
+    # إزالة أي أرقام مشاهدات مفصولة بفاصلة مثل "1,380" أو "20,152"
+    s = re.sub(r"\s+\d{1,3}(?:,\d{3})+$", "", s).strip()
+    return s
 
 
 def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
     if not label:
         return 0
-    raw = label.translate(ARABIC_DIGITS).strip()
+    cleaned_lbl = clean_date_label(label)
+    if not cleaned_lbl:
+        return 0
+    raw = cleaned_lbl.translate(ARABIC_DIGITS).strip()
     if not raw:
         return 0
     lower = raw.lower()
 
+    # 1. تواريخ ISO الصريحة
     m_iso = re.search(r"(\d{4})-(\d{2})-(\d{2})(?:[Tt\s](\d{2}):(\d{2})(?::(\d{2}))?)?", raw)
     if m_iso:
         try:
@@ -108,19 +211,21 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
             ss = int(m_iso.group(6)) if m_iso.group(6) else 0
             dt = datetime(y, mo, d, hh, mm, ss, tzinfo=timezone.utc)
             ts = int(dt.timestamp() * 1000)
+            if ts > now_ms + MAX_FUTURE_SKEW_MS or ts < MIN_VALID_TS_MS:
+                return 0
             if not m_iso.group(4) and ts > now_ms - 3_600_000:
                 return now_ms - (6 * 3_600_000)
             return min(ts, now_ms)
         except Exception:
             pass
 
+    # 2. تواريخ تقويمية (عربية وإنجليزية)
     norm_date = raw
     for ar_m, en_m in AR_MONTHS.items():
         if ar_m in norm_date:
             norm_date = norm_date.replace(ar_m, en_m)
     norm_date = re.sub(r"\s+", " ", norm_date).strip()
 
-    # استخراج جزء التاريخ فقط لتجاهل عدد المشاهدات الملتصق مثل "3 December, 2026 122,060"
     m_date = re.search(
         r"(\d{1,2}\s+[A-Za-z]+,?\s+\d{4}|[A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
         norm_date,
@@ -135,49 +240,73 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
             try:
                 dt = datetime.strptime(date_only, fmt).replace(tzinfo=timezone.utc)
                 ts = int(dt.timestamp() * 1000)
+                if ts > now_ms + MAX_FUTURE_SKEW_MS or ts < MIN_VALID_TS_MS:
+                    return 0
                 if ts > now_ms - 3_600_000:
                     return now_ms - (6 * 3_600_000)
                 return min(ts, now_ms)
             except Exception:
                 pass
 
-    m_num = re.search(r"(\d+)", lower)
-    num = int(m_num.group(1)) if m_num else None
+    # 3. تواريخ نسبية — ربط الرقم بوحدة الزمن مباشرة لمنع الخلط مع أي أرقام زائدة
+    rel_clean = re.sub(r"\b\d{1,3}(?:,\d{3})+\b", " ", lower)
+    rel_clean = re.sub(r"\s+", " ", rel_clean).strip()
+
+    def unit_num(pattern: str) -> int | None:
+        m = re.search(pattern, rel_clean)
+        return int(m.group(1)) if m else None
 
     age_ms = None
-    if any(k in lower for k in ("الآن", "الان", "just now", "moments ago")):
+    if any(k in rel_clean for k in ("الآن", "الان", "just now", "moments ago", "a few seconds")):
         age_ms = 15_000
-    elif any(k in lower for k in ("ثان", "ثوان", "sec")) or re.search(r"\b\d+\s*s\b", lower):
-        age_ms = (num or 15) * 1_000
-    elif "دقيقتين" in lower:
+    elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:ثان|ثوان|sec|s\b)")) is not None:
+        age_ms = max(1, n) * 1_000
+    elif any(k in rel_clean for k in ("ثانية", "ثانيه", "a second", "second ago")):
+        age_ms = 15_000
+    elif "دقيقتين" in rel_clean:
         age_ms = 2 * 60_000
-    elif any(k in lower for k in ("دقيق", "دقائق", "دقايق", "min")) or re.search(r"\b\d+\s*m\b", lower):
-        age_ms = (num or 1) * 60_000
-    elif "ساعتين" in lower:
+    elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:دقيق|دقائق|دقايق|min|m\b|د(?:\s|$))")) is not None:
+        age_ms = max(1, n) * 60_000
+    elif any(k in rel_clean for k in ("دقيقة", "دقيقه", "a minute", "minute ago", "min ago")):
+        age_ms = 60_000
+    elif "ساعتين" in rel_clean:
         age_ms = 2 * 3_600_000
-    elif any(k in lower for k in ("ساع", "hour", "hr")) or re.search(r"\b\d+\s*h\b", lower):
-        age_ms = (num or 1) * 3_600_000
-    elif "يومين" in lower:
+    elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:ساع|hour|hr|h\b|س(?:\s|$))")) is not None:
+        age_ms = max(1, n) * 3_600_000
+    elif any(k in rel_clean for k in ("ساعة", "ساعه", "an hour", "hour ago", "hr ago")):
+        age_ms = 3_600_000
+    elif "يومين" in rel_clean:
         age_ms = 2 * 86_400_000
-    elif any(k in lower for k in ("أمس", "امس", "البارح", "yesterday")):
+    elif any(k in rel_clean for k in ("أمس", "امس", "البارح", "yesterday")):
         age_ms = 86_400_000
-    elif any(k in lower for k in ("يوم", "أيام", "ايام", "day")) or re.search(r"\b\d+\s*d\b", lower):
-        age_ms = (num or 1) * 86_400_000
-    elif any(k in lower for k in ("أسبوعين", "اسبوعين")):
+    elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:يوم|أيام|ايام|day|d\b|ي(?:\s|$))")) is not None:
+        age_ms = max(1, n) * 86_400_000
+    elif any(k in rel_clean for k in ("يوم واحد", "منذ يوم", "قبل يوم", "a day", "day ago")):
+        age_ms = 86_400_000
+    elif any(k in rel_clean for k in ("أسبوعين", "اسبوعين")):
         age_ms = 14 * 86_400_000
-    elif any(k in lower for k in ("أسبوع", "اسبوع", "أسابيع", "اسابيع", "week")) or re.search(r"\b\d+\s*w\b", lower):
-        age_ms = (num or 1) * 7 * 86_400_000
-    elif "شهرين" in lower:
+    elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:أسبوع|اسبوع|أسابيع|اسابيع|week|wk|w\b)")) is not None:
+        age_ms = max(1, n) * 7 * 86_400_000
+    elif any(k in rel_clean for k in ("أسبوع", "اسبوع", "a week", "week ago")):
+        age_ms = 7 * 86_400_000
+    elif "شهرين" in rel_clean:
         age_ms = 60 * 86_400_000
-    elif any(k in lower for k in ("شهر", "أشهر", "اشهر", "month")) or re.search(r"\b\d+\s*mo\b", lower):
-        age_ms = (num or 1) * 30 * 86_400_000
-    elif any(k in lower for k in ("سنة", "سنه", "سنوات", "year")) or re.search(r"\b\d+\s*y\b", lower):
-        age_ms = (num or 1) * 365 * 86_400_000
-    elif any(k in lower for k in ("اليوم", "today")):
+    elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:شهر|أشهر|اشهر|شهور|month|mo\b)")) is not None:
+        age_ms = max(1, n) * 30 * 86_400_000
+    elif any(k in rel_clean for k in ("شهر", "a month", "month ago")):
+        age_ms = 30 * 86_400_000
+    elif any(k in rel_clean for k in ("سنتين", "عامين")):
+        age_ms = 730 * 86_400_000
+    elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:سنة|سنه|سنوات|أعوام|اعوام|عام|year|yr|y\b)")) is not None:
+        age_ms = max(1, n) * 365 * 86_400_000
+    elif any(k in rel_clean for k in ("سنة", "سنه", "عام", "a year", "year ago")):
+        age_ms = 365 * 86_400_000
+    elif any(k in rel_clean for k in ("اليوم", "today")):
         age_ms = 6 * 3_600_000
 
     if age_ms is not None:
-        return max(1, now_ms - age_ms)
+        ts = max(1, now_ms - age_ms)
+        return ts if ts >= MIN_VALID_TS_MS else 0
     return 0
 
 
@@ -274,10 +403,14 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
     items, seen = [], set()
 
     for idx, card in enumerate(cards):
-        a = card.select_one(".post-title a, h3 a, a[href*='/manga/']")
-        if not a or not a.get("href"):
+        title_a = card.select_one(
+            ".post-title h3 a, .post-title h5 a, .post-title h4 a, .post-title a, "
+            "h3.h5 a, h3 a, h4 a, .aqua-manga-card__title a"
+        )
+        link_a = title_a or card.select_one("a[href*='/manga/'], a[href*='/series/'], a[href*='/webtoon/']")
+        if not link_a or not link_a.get("href"):
             continue
-        m = re.search(r"/(?:manga|series|webtoon)/([^/?#]+)", a["href"], re.I)
+        m = re.search(r"/(?:manga|series|webtoon)/([^/?#]+)", link_a["href"], re.I)
         if not m:
             continue
         slug = m.group(1).strip()
@@ -285,7 +418,7 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
             continue
         seen.add(slug)
 
-        title = a.get_text(" ", strip=True) or (a.get("title") or "").strip() or unquote(slug).replace("-", " ")
+        title = extract_clean_title(card, title_a, link_a, slug)
         if is_cf_blocked("", title):
             continue
 
@@ -296,7 +429,7 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
             if not ch_a:
                 continue
             ch_href = (ch_a.get("href") or "").strip()
-            ch_txt = ch_a.get_text(" ", strip=True)
+            ch_txt = get_text_without_badges(ch_a) or ch_a.get_text(" ", strip=True)
             if is_locked_node(ch_row, ch_href, ch_txt):
                 continue
 
@@ -308,14 +441,14 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
                 continue
             seen_ch.add(ch_num)
 
-            date_candidates = []
+            date_candidates: list[str] = []
             for sel in (".c-new-tag a[title]", ".post-on a[title]"):
                 el = ch_row.select_one(sel)
                 if el and el.get("title"):
-                    date_candidates.append(el["title"].strip())
+                    date_candidates.append(str(el["title"]).strip())
             time_el = ch_row.select_one("time[datetime]")
             if time_el and time_el.get("datetime"):
-                date_candidates.append(time_el["datetime"].strip())
+                date_candidates.append(str(time_el["datetime"]).strip())
             post_on = ch_row.select_one(".post-on, .chapter-release-date, .aqua-manga-card__date")
             if post_on:
                 date_candidates.append(post_on.get_text(" ", strip=True))
@@ -323,15 +456,16 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
             ch_ts = 0
             pub_label = ""
             for cand in date_candidates:
-                if not cand:
+                clean_cand = clean_date_label(cand)
+                if not clean_cand:
                     continue
-                parsed = parse_relative_ts_ms(cand, now_ms - idx * 500)
+                parsed = parse_relative_ts_ms(clean_cand, now_ms - idx * 500)
                 if parsed > 0:
                     ch_ts = parsed
-                    pub_label = cand
+                    pub_label = clean_cand
                     break
             if not pub_label and date_candidates:
-                pub_label = date_candidates[0]
+                pub_label = clean_date_label(date_candidates[0])
 
             chapters.append({
                 "id": rel_id,
@@ -365,10 +499,11 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
     items, seen = [], set()
 
     for idx, card in enumerate(cards):
-        a = card.select_one("a[href*='/series/'], a[href*='/manga/'], a")
-        if not a or not a.get("href"):
+        title_el = card.select_one(".luf h4, .luf h3, h3, h4, .tt")
+        link_a = card.select_one(".luf a[href*='/series/'], .luf a[href*='/manga/'], a[href*='/series/'], a[href*='/manga/'], a")
+        if not link_a or not link_a.get("href"):
             continue
-        m = re.search(r"/(?:series|manga)/([^/?#]+)", a["href"], re.I)
+        m = re.search(r"/(?:series|manga)/([^/?#]+)", link_a["href"], re.I)
         if not m:
             continue
         slug = m.group(1).strip()
@@ -376,8 +511,7 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             continue
         seen.add(slug)
 
-        h = card.select_one("h3, h4, .tt")
-        title = (h.get_text(" ", strip=True) if h else "") or (a.get("title") or "").strip() or unquote(slug).replace("-", " ")
+        title = extract_clean_title(card, title_el, link_a, slug)
         if is_cf_blocked("", title):
             continue
 
@@ -388,7 +522,7 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             if not ch_a:
                 continue
             ch_href = (ch_a.get("href") or "").strip()
-            ch_txt = ch_a.get_text(" ", strip=True)
+            ch_txt = get_text_without_badges(ch_a) or ch_a.get_text(" ", strip=True)
             if is_locked_node(li, ch_href, ch_txt):
                 continue
             rel_id = clean_chapter_rel_id(ch_href)
@@ -399,9 +533,32 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                 continue
             seen_ch.add(ch_num)
 
-            time_el = li.select_one("span, time")
-            time_lbl = (time_el.get("datetime") or time_el.get_text(" ", strip=True) or "").strip() if time_el else ""
-            ch_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
+            # جمع مرشحات التاريخ الحقيقية وتجنّب التقاط span رقم الفصل داخل <a>
+            date_candidates: list[str] = []
+            for sel in ("time[datetime]", ".dt", ".chapterdate", ".time", ".date", "i"):
+                el = li.select_one(sel)
+                if el:
+                    val = (el.get("datetime") or el.get("title") or el.get_text(" ", strip=True) or "").strip()
+                    if val:
+                        date_candidates.append(val)
+            for sp in reversed(li.find_all("span")):
+                if sp.find_parent("a") is not None:
+                    continue
+                val = (sp.get("title") or sp.get_text(" ", strip=True) or "").strip()
+                if val:
+                    date_candidates.append(val)
+
+            ch_ts = 0
+            time_lbl = ""
+            for cand in date_candidates:
+                clean_cand = clean_date_label(cand)
+                if not clean_cand:
+                    continue
+                parsed = parse_relative_ts_ms(clean_cand, now_ms - idx * 500)
+                if parsed > 0:
+                    ch_ts = parsed
+                    time_lbl = clean_cand
+                    break
 
             chapters.append({
                 "id": rel_id,
@@ -433,10 +590,11 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
     soup = BeautifulSoup(html, "html.parser")
     items, seen = [], set()
     for idx, card in enumerate(soup.select("article.manga-card")):
-        a = card.select_one(".manga-title a, a[href*='/manga/']")
-        if not a or not a.get("href"):
+        title_a = card.select_one(".manga-title a, h3 a, h4 a")
+        link_a = title_a or card.select_one("a[href*='/manga/']")
+        if not link_a or not link_a.get("href"):
             continue
-        m = re.search(r"/manga/([^/?#]+)", a["href"], re.I)
+        m = re.search(r"/manga/([^/?#]+)", link_a["href"], re.I)
         if not m:
             continue
         slug = m.group(1).strip()
@@ -444,12 +602,13 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             continue
         seen.add(slug)
 
-        title = a.get_text(" ", strip=True) or slug.replace("-", " ")
+        title = extract_clean_title(card, title_a, link_a, slug)
         if is_cf_blocked("", title):
             continue
 
         time_el = card.select_one("time, .chapter-time, .manga-time")
-        time_lbl = (time_el.get("datetime") or time_el.get("title") or time_el.get_text(" ", strip=True) or "").strip() if time_el else ""
+        raw_time = (time_el.get("datetime") or time_el.get("title") or time_el.get_text(" ", strip=True) or "").strip() if time_el else ""
+        time_lbl = clean_date_label(raw_time)
         card_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
 
         chapters = []
@@ -458,7 +617,7 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             if href.rstrip("/").endswith(f"/manga/{slug}"):
                 continue
             rel_id = clean_chapter_rel_id(href)
-            ch_txt = ch_a.get_text(" ", strip=True)
+            ch_txt = get_text_without_badges(ch_a) or ch_a.get_text(" ", strip=True)
             ch_num = extract_ch_num_str(ch_txt, rel_id.rsplit("/", 1)[-1])
             if rel_id and ch_num:
                 chapters.append({
@@ -525,10 +684,13 @@ def extract_detail_metadata(
     base_url: str,
     fallback_title: str,
     fallback_cover: str | None,
+    slug: str = "",
 ) -> tuple[str, str | None, str, str, list[str]]:
     title_el = soup.select_one(".post-title h1, .entry-title, h1.manga-title, h1")
-    title = title_el.get_text(" ", strip=True) if title_el else ""
-    title = title or fallback_title
+    raw_title = get_text_without_badges(title_el) if title_el else ""
+    if not raw_title or is_badge_title(raw_title):
+        raw_title = fallback_title if not is_badge_title(fallback_title) else title_from_slug(slug)
+    title = raw_title
 
     cover_box = soup.select_one(".summary_image, .thumbook .thumb, .manga-cover, .seriestucontl .thumb")
     cover = extract_img(base_url, cover_box)
@@ -579,7 +741,7 @@ def parse_chapter_rows_from_soup(
         if not ch_a:
             continue
         ch_href = (ch_a.get("href") or "").strip()
-        ch_txt = ch_a.get_text(" ", strip=True)
+        ch_txt = get_text_without_badges(ch_a) or ch_a.get_text(" ", strip=True)
         if is_locked_node(row, ch_href, ch_txt):
             continue
 
@@ -596,13 +758,14 @@ def parse_chapter_rows_from_soup(
         seen_ch.add(rel_id)
 
         date_el = (
-            row.select_one(".chapter-release-date i, .chapter-release-date, .chapterdate, .epl-date, time")
+            row.select_one(".chapter-release-date a[title], .chapter-release-date i, .chapter-release-date, .chapterdate, .epl-date, time")
             if getattr(row, "name", "") != "a"
             else None
         )
-        pub_label = ""
+        raw_pub = ""
         if date_el:
-            pub_label = (date_el.get("datetime") or date_el.get("title") or date_el.get_text(" ", strip=True) or "").strip()
+            raw_pub = (date_el.get("datetime") or date_el.get("title") or date_el.get_text(" ", strip=True) or "").strip()
+        pub_label = clean_date_label(raw_pub)
         ch_ts = parse_relative_ts_ms(pub_label, now_ms - idx * 200)
 
         chapters.append({
@@ -726,7 +889,7 @@ def prefetch_detail_entry(src: dict, item: dict) -> dict | None:
 
     soup = BeautifulSoup(html_text, "html.parser")
     title, cover, desc, status, genres = extract_detail_metadata(
-        soup, base, str(item.get("title") or manga_id), item.get("cover")
+        soup, base, str(item.get("title") or manga_id), item.get("cover"), manga_id
     )
     if is_cf_blocked("", title):
         return None
@@ -927,6 +1090,7 @@ def fetch_ar_warm_queue(poster, api_key: str, limit: int) -> list[dict]:
 
 
 def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str, src_map: dict[str, dict]) -> list[dict]:
+    """تدعيم أعمال المصدر الأساسي فقط بالمصادر الداعمة دون خلط معرفات مصادر أخرى تحت اسم المصدر الأساسي"""
     primary_lang = (src_map.get(primary_id) or {}).get("lang", "ar")
     primary_items = results_by_source.get(primary_id, [])
     by_key: dict[str, dict] = {}
@@ -938,6 +1102,7 @@ def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str,
         item_copy = dict(it)
         item_copy["is_primary"] = True
         item_copy["support_sources"] = []
+        item_copy["latest_chapters"] = list(it.get("latest_chapters") or [])
         by_key[k] = item_copy
 
     for sid, items in results_by_source.items():
@@ -947,43 +1112,40 @@ def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str,
             continue
         for sup in items:
             k = sup.get("title_key") or normalize_title_key(sup["title"])
-            if not k:
+            if not k or k not in by_key:
                 continue
 
-            if k in by_key:
-                base_it = by_key[k]
-                sup_ch = sup.get("latest_chapter", "")
-                base_it["support_sources"].append({
-                    "source_id": sid,
-                    "id": sup["id"],
-                    "manga_id": sup["id"],
-                    "chapter": sup_ch,
-                    "latest_chapter": sup_ch,
-                    "updated_at_ms": sup.get("updated_at_ms", 0),
-                })
+            base_it = by_key[k]
+            sup_ch = sup.get("latest_chapter", "")
+            base_it["support_sources"].append({
+                "source_id": sid,
+                "id": sup["id"],
+                "manga_id": sup["id"],
+                "chapter": sup_ch,
+                "latest_chapter": sup_ch,
+                "updated_at_ms": sup.get("updated_at_ms", 0),
+            })
 
-                base_ch_num = parse_ch_float(base_it.get("latest_chapter"))
-                existing_ch_nums = {
-                    parse_ch_float(c.get("chapter"))
-                    for c in base_it.get("latest_chapters", [])
-                    if parse_ch_float(c.get("chapter")) >= 0
-                }
+            base_ch_num = parse_ch_float(base_it.get("latest_chapter"))
+            existing_ch_nums = {
+                parse_ch_float(c.get("chapter"))
+                for c in base_it.get("latest_chapters", [])
+                if parse_ch_float(c.get("chapter")) >= 0
+            }
 
-                for sc in sup.get("latest_chapters", []):
-                    sc_num = parse_ch_float(sc.get("chapter"))
-                    if sc_num > base_ch_num and sc_num not in existing_ch_nums:
-                        base_it["latest_chapters"].insert(0, sc)
-                        existing_ch_nums.add(sc_num)
-                        base_it["latest_chapter"] = sc.get("chapter") or base_it["latest_chapter"]
+            added_newer = False
+            for sc in sup.get("latest_chapters", []):
+                sc_num = parse_ch_float(sc.get("chapter"))
+                if sc_num > base_ch_num and sc_num not in existing_ch_nums:
+                    base_it["latest_chapters"].insert(0, sc)
+                    existing_ch_nums.add(sc_num)
+                    base_it["latest_chapter"] = sc.get("chapter") or base_it["latest_chapter"]
+                    added_newer = True
 
-                base_it["latest_chapters"] = base_it["latest_chapters"][:5]
-                if int(sup.get("updated_at_ms") or 0) > int(base_it.get("updated_at_ms") or 0):
-                    base_it["updated_at_ms"] = int(sup.get("updated_at_ms") or 0)
-            else:
-                sup_copy = dict(sup)
-                sup_copy["is_primary"] = False
-                sup_copy["support_sources"] = []
-                by_key[k] = sup_copy
+            base_it["latest_chapters"] = base_it["latest_chapters"][:5]
+            sup_ts = int(sup.get("updated_at_ms") or 0)
+            if added_newer and sup_ts > int(base_it.get("updated_at_ms") or 0):
+                base_it["updated_at_ms"] = sup_ts
 
     merged = list(by_key.values())
     merged.sort(key=lambda x: int(x.get("updated_at_ms") or 0), reverse=True)
@@ -1036,7 +1198,7 @@ def main():
             sid, items, ms = fut.result()
             results_by_source[sid] = items
             latency_by_source[sid] = ms
-            dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) > 1_577_836_800_000)
+            dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
             print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
     entries: list[dict] = []
@@ -1180,7 +1342,7 @@ def main():
                     prefetched += 1
             print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} chapter page lists")
 
-    # 7. بناء القائمة المدمجة للمصدر الأساسي (بنفس لغته فقط)
+    # 7. بناء القائمة المدمجة للمصدر الأساسي فقط
     merged_items = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID, src_map)
     if merged_items:
         entries.append({
