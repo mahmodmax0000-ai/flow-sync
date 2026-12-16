@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/api/v1/sources.php")
-API_KEY = os.environ.get("MANGAFLOW_API_KEY", "")
+API_KEY = os.environ.get("MANGAFLOW_API_KEY", "").strip()
 PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip()
 
 SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "8.0"))
@@ -103,6 +103,13 @@ def get_thread_session() -> requests.Session:
         sess = requests.Session(impersonate="chrome")
         _THREAD_LOCAL.session = sess
     return sess
+
+
+def api_auth_headers(api_key: str, json_body: bool = False) -> dict[str, str]:
+    headers = {"X-MangaFlow-Key": api_key}
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    return headers
 
 
 def is_cf_blocked(html: str, title: str = "") -> bool:
@@ -672,10 +679,11 @@ def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str
             if not val or val.lower().startswith("data:") or val.lower().endswith(".svg"):
                 continue
             full = urljoin(base_url + "/", val.replace(" ", "%20"))
-            if is_valid_img_url(full) and full not in seen:
-                seen.add(full)
-                dom_urls.append(full)
-            break
+            if is_valid_img_url(full):
+                if full not in seen:
+                    seen.add(full)
+                    dom_urls.append(full)
+                break
     return dom_urls if len(dom_urls) >= len(js_urls) else js_urls
 
 
@@ -1078,35 +1086,51 @@ def fetch_ar_warm_queue(poster, api_key: str, limit: int) -> list[dict]:
     if limit <= 0:
         return []
     try:
-        url = f"{API_ENDPOINT}?key={api_key}&action=warm_queue&limit={limit}"
-        r = poster.get(url, headers={"X-MangaFlow-Key": api_key}, timeout=12)
+        url = f"{API_ENDPOINT}?action=warm_queue&limit={limit}"
+        r = poster.get(url, headers=api_auth_headers(api_key), timeout=12)
         if r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("items"), list):
                 return payload["items"]
     except Exception as e:
-        print(f"[WARM_QUEUE] Skip: {e}")
+        print(f"[WARM_QUEUE] Skip: {type(e).__name__}")
     return []
 
 
-def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str, src_map: dict[str, dict]) -> list[dict]:
-    """تدعيم أعمال المصدر الأساسي فقط بالمصادر الداعمة دون خلط معرفات مصادر أخرى تحت اسم المصدر الأساسي"""
+def build_merged_feed(
+    results_by_source: dict[str, list[dict]],
+    primary_id: str,
+    src_map: dict[str, dict],
+) -> tuple[list[dict], str]:
+    """تدعيم أعمال المصدر الأساسي بالمصادر الداعمة مع بديل تلقائي إذا حُظر المصدر الأساسي"""
     primary_lang = (src_map.get(primary_id) or {}).get("lang", "ar")
-    primary_items = results_by_source.get(primary_id, [])
-    by_key: dict[str, dict] = {}
+    effective_primary = primary_id
 
+    if not results_by_source.get(effective_primary):
+        for s in CF_SOURCES:
+            sid = s["id"]
+            if s.get("lang") == primary_lang and results_by_source.get(sid):
+                effective_primary = sid
+                print(f"[MERGED] Primary '{primary_id}' unavailable; using fallback '{effective_primary}'")
+                break
+
+    primary_items = results_by_source.get(effective_primary, [])
+    if not primary_items:
+        return [], effective_primary
+
+    by_key: dict[str, dict] = {}
     for it in primary_items:
         k = it.get("title_key") or normalize_title_key(it["title"])
         if not k:
             continue
         item_copy = dict(it)
-        item_copy["is_primary"] = True
+        item_copy["is_primary"] = (effective_primary == primary_id)
         item_copy["support_sources"] = []
         item_copy["latest_chapters"] = list(it.get("latest_chapters") or [])
         by_key[k] = item_copy
 
     for sid, items in results_by_source.items():
-        if sid == primary_id:
+        if sid == effective_primary:
             continue
         if (src_map.get(sid) or {}).get("lang", "ar") != primary_lang:
             continue
@@ -1149,35 +1173,46 @@ def build_merged_feed(results_by_source: dict[str, list[dict]], primary_id: str,
 
     merged = list(by_key.values())
     merged.sort(key=lambda x: int(x.get("updated_at_ms") or 0), reverse=True)
-    return merged[:40]
+    return merged[:40], effective_primary
 
 
 def post_ingest_batches(poster, ingest_url: str, api_key: str, entries: list[dict], batch_size: int = 25) -> None:
     total_batches = (len(entries) + batch_size - 1) // batch_size
+    headers = api_auth_headers(api_key, json_body=True)
+
     for idx in range(0, len(entries), batch_size):
         batch = entries[idx : idx + batch_size]
         batch_num = (idx // batch_size) + 1
-        try:
-            resp = poster.post(
-                ingest_url,
-                headers={"X-MangaFlow-Key": api_key, "Content-Type": "application/json"},
-                json={"entries": batch},
-                timeout=30,
-            )
-            print(f"[INGEST {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text}")
-        except Exception as e:
-            print(f"[INGEST {batch_num}/{total_batches}] ERR: {e}")
+        for attempt in (1, 2):
+            try:
+                resp = poster.post(
+                    ingest_url,
+                    headers=headers,
+                    json={"entries": batch},
+                    timeout=30,
+                )
+                if resp.status_code >= 500 and attempt == 1:
+                    time.sleep(2.0)
+                    continue
+                print(f"[INGEST {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text}")
+                break
+            except Exception as e:
+                if attempt == 1:
+                    time.sleep(2.0)
+                    continue
+                print(f"[INGEST {batch_num}/{total_batches}] ERR: {type(e).__name__}")
 
 
 def warm_home_feeds(poster, api_key: str) -> None:
     """إعادة تسخين كاش home_feed (عربي وإنجليزي) فور انتهاء الـ ingest ليكون جاهزاً لأول مستخدم"""
+    headers = api_auth_headers(api_key)
     for lang in ("ar", "en"):
         try:
-            url = f"{API_ENDPOINT}?key={api_key}&action=home_feed&lang={lang}&refresh=1"
-            r = poster.get(url, headers={"X-MangaFlow-Key": api_key}, timeout=15)
+            url = f"{API_ENDPOINT}?action=home_feed&lang={lang}&refresh=1"
+            r = poster.get(url, headers=headers, timeout=15)
             print(f"[WARM_HOME] lang={lang} HTTP {r.status_code}")
         except Exception as e:
-            print(f"[WARM_HOME] lang={lang} ERR: {e}")
+            print(f"[WARM_HOME] lang={lang} ERR: {type(e).__name__}")
 
 
 def main():
@@ -1342,8 +1377,8 @@ def main():
                     prefetched += 1
             print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} chapter page lists")
 
-    # 7. بناء القائمة المدمجة للمصدر الأساسي فقط
-    merged_items = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID, src_map)
+    # 7. بناء القائمة المدمجة للمصدر الأساسي (مع بديل تلقائي عند تعذر الأساسي)
+    merged_items, effective_primary = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID, src_map)
     if merged_items:
         entries.append({
             "source_id": PRIMARY_SOURCE_ID,
@@ -1352,7 +1387,7 @@ def main():
             "ttl_sec": 1800,
             "data": {
                 "ok": True,
-                "primary_source": PRIMARY_SOURCE_ID,
+                "primary_source": effective_primary,
                 "items": merged_items,
                 "synced_by": "github_actions_cf_worker_merged",
             },
@@ -1362,7 +1397,7 @@ def main():
         print("No entries collected.")
         return
 
-    ingest_url = f"{API_ENDPOINT}?key={API_KEY}&action=ingest"
+    ingest_url = f"{API_ENDPOINT}?action=ingest"
     post_ingest_batches(poster, ingest_url, API_KEY, entries, batch_size=25)
     warm_home_feeds(poster, API_KEY)
 
