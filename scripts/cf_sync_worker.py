@@ -18,13 +18,14 @@ CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "7.0"))
 DETAIL_TIMEOUT_SEC = float(os.environ.get("DETAIL_TIMEOUT_SEC", "9.0"))
 MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "12"))
 
-# إعدادات الكاش والتوسّع: أولوية كاملة للأعمال العربية فقط
+# إعدادات الكاش والتوسّع: أولوية كاملة للأعمال العربية + تخطي الكاش الساري عبر fresh_details
 PREFETCH_DETAILS_AR = int(os.environ.get("PREFETCH_DETAILS_AR", "25"))
 PREFETCH_DETAILS_EN = int(os.environ.get("PREFETCH_DETAILS_EN", "6"))
 PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "15"))
 PREFETCH_CHAPTERS_EN = int(os.environ.get("PREFETCH_CHAPTERS_EN", "3"))
-WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "25"))
-AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "4"))
+WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "60"))
+AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "8"))
+FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
 
 DETAIL_TTL_AR_SEC = 86400  # 24 ساعة للأعمال العربية
 DETAIL_TTL_EN_SEC = 7200   # ساعتان للأعمال الإنجليزية
@@ -1097,6 +1098,37 @@ def fetch_ar_warm_queue(poster, api_key: str, limit: int) -> list[dict]:
     return []
 
 
+def fetch_fresh_details_map(poster, api_key: str, min_remaining_sec: int) -> dict[str, dict]:
+    """جلب خريطة الأعمال التي لا تزال تفاصيلها سارية في catalog_index لتخطي إعادة سحبها"""
+    try:
+        url = f"{API_ENDPOINT}?action=fresh_details&min_remaining={max(0, min_remaining_sec)}"
+        r = poster.get(url, headers=api_auth_headers(api_key), timeout=12)
+        if r.status_code == 200:
+            payload = r.json()
+            if payload.get("ok") and isinstance(payload.get("fresh"), dict):
+                return payload["fresh"]
+    except Exception as e:
+        print(f"[FRESH_DETAILS] Skip: {type(e).__name__}")
+    return {}
+
+
+def should_skip_fresh_detail(
+    fresh_map: dict[str, dict],
+    source_id: str,
+    manga_id: str,
+    incoming_latest_ch: str = "",
+) -> bool:
+    info = fresh_map.get(f"{source_id}|{manga_id}")
+    if not isinstance(info, dict):
+        return False
+    in_num = parse_ch_float(incoming_latest_ch)
+    cached_num = parse_ch_float(str(info.get("latest_chapter") or ""))
+    # إذا نزل فصل أحدث فعلاً نعيد السحب فوراً لتحديث قائمة الفصول والصفحات
+    if in_num >= 0.0 and cached_num >= 0.0 and in_num > cached_num + 0.001:
+        return False
+    return True
+
+
 def build_merged_feed(
     results_by_source: dict[str, list[dict]],
     primary_id: str,
@@ -1209,7 +1241,7 @@ def warm_home_feeds(poster, api_key: str) -> None:
     for lang in ("ar", "en"):
         try:
             url = f"{API_ENDPOINT}?action=home_feed&lang={lang}&refresh=1"
-            r = poster.get(url, headers=headers, timeout=15)
+            r = poster.get(url, headers=headers, timeout=20)
             print(f"[WARM_HOME] lang={lang} HTTP {r.status_code}")
         except Exception as e:
             print(f"[WARM_HOME] lang={lang} ERR: {type(e).__name__}")
@@ -1222,6 +1254,10 @@ def main():
     poster = requests.Session(impersonate="chrome")
     src_map = {s["id"]: s for s in CF_SOURCES}
     ar_sources = [s for s in CF_SOURCES if s.get("lang") == "ar"]
+
+    # 0. جلب خريطة التفاصيل السارية من السيرفر لتخطي الأعمال التي لم تتغيّر
+    fresh_details_map = fetch_fresh_details_map(poster, API_KEY, FRESH_MIN_REMAINING_SEC)
+    print(f"[FRESH_DETAILS] Loaded {len(fresh_details_map)} fresh cached manga details from server")
 
     results_by_source: dict[str, list[dict]] = {}
     latency_by_source: dict[str, int] = {}
@@ -1239,6 +1275,7 @@ def main():
     entries: list[dict] = []
     detail_jobs: list[tuple[dict, dict]] = []
     seen_detail_keys: set[tuple[str, str]] = set()
+    skipped_fresh_keys: set[tuple[str, str]] = set()
     prefetch_jobs: list[tuple[dict, dict, dict]] = []
     seen_page_keys: set[tuple[str, str, str]] = set()
     ar_priority_chapters_set: set[tuple[str, str]] = set()
@@ -1251,6 +1288,12 @@ def main():
         if key in seen_detail_keys:
             return False
         seen_detail_keys.add(key)
+
+        in_ch = str(m_obj.get("latest_chapter") or "")
+        if should_skip_fresh_detail(fresh_details_map, s_obj["id"], m_id, in_ch):
+            skipped_fresh_keys.add(key)
+            return False
+
         detail_jobs.append((s_obj, m_obj))
         return True
 
@@ -1265,7 +1308,7 @@ def main():
         seen_page_keys.add(key)
         prefetch_jobs.append((s_obj, m_obj, c_obj))
 
-    # 2. تجهيز وظائف الكاش للرئيسية (موسّعة للعربي وخفيفة للإنجليزي)
+    # 2. تجهيز وظائف الكاش للرئيسية (موسّعة للعربي وخفيفة للإنجليزي مع تخطي الساري)
     for sid, items in results_by_source.items():
         if not items or sid not in src_map:
             continue
@@ -1291,12 +1334,14 @@ def main():
         for it in items[:d_limit]:
             add_detail_job(s_obj, it)
 
-        for it in items[:c_limit]:
+        for idx_it, it in enumerate(items[:c_limit]):
+            m_id = str(it.get("id") or "").strip().strip("/")
             chs = it.get("latest_chapters") or []
-            if chs:
+            # سحب صفحات أحدث فصل فقط عند نزول فصل جديد أو غياب الكاش (مع ضمان أحدث 3 أعمال دائماً)
+            if chs and (idx_it < 3 or (sid, m_id) not in skipped_fresh_keys):
                 add_page_job(s_obj, it, chs[0])
-            if is_ar and it.get("id"):
-                ar_priority_chapters_set.add((sid, str(it["id"]).strip().strip("/")))
+            if is_ar and m_id and (sid, m_id) not in skipped_fresh_keys:
+                ar_priority_chapters_set.add((sid, m_id))
 
     # 3. إضافة الأعمال العربية المطلوبة في البحث أو الفاشلة بـ CF من طابور warm_queue
     warm_items = fetch_ar_warm_queue(poster, API_KEY, WARM_QUEUE_LIMIT)
@@ -1340,6 +1385,10 @@ def main():
                         added_here += 1
                         expanded_added += 1
         print(f"[AR_EXPAND] Page {rot_page}: queued {expanded_added} additional popular AR works")
+
+    print(
+        f"[PLAN] detail_jobs={len(detail_jobs)} | skipped_fresh={len(skipped_fresh_keys)} | initial_page_jobs={len(prefetch_jobs)}"
+    )
 
     # 5. سحب تفاصيل الأعمال وقوائم الفصول الكاملة (action=detail)
     if detail_jobs:
