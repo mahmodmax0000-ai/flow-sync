@@ -1,8 +1,11 @@
 import hashlib
 import os
+import queue
+import random
 import re
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from urllib.parse import unquote, urljoin
@@ -13,18 +16,24 @@ API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/ap
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "").strip()
 PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip()
 
-SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "8.0"))
-CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "7.0"))
-DETAIL_TIMEOUT_SEC = float(os.environ.get("DETAIL_TIMEOUT_SEC", "9.0"))
-MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "12"))
+SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "10.0"))
+CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "9.0"))
+DETAIL_TIMEOUT_SEC = float(os.environ.get("DETAIL_TIMEOUT_SEC", "11.0"))
+MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "10"))
+
+# حماية ضد حظر Cloudflare: سقف تزامن لكل دومين + تهدئة بين الطلبات + قاطع دائرة تلقائي
+PER_HOST_CONCURRENCY = int(os.environ.get("PER_HOST_CONCURRENCY", "2"))
+PER_HOST_MIN_INTERVAL_SEC = float(os.environ.get("PER_HOST_MIN_INTERVAL_SEC", "0.45"))
+SOURCE_CB_THRESHOLD = int(os.environ.get("SOURCE_CB_THRESHOLD", "4"))
+MAX_DETAIL_JOBS_PER_SOURCE = int(os.environ.get("MAX_DETAIL_JOBS_PER_SOURCE", "20"))
 
 # إعدادات الكاش والتوسّع: أولوية كاملة للأعمال العربية + تخطي الكاش الساري عبر fresh_details
-PREFETCH_DETAILS_AR = int(os.environ.get("PREFETCH_DETAILS_AR", "25"))
+PREFETCH_DETAILS_AR = int(os.environ.get("PREFETCH_DETAILS_AR", "20"))
 PREFETCH_DETAILS_EN = int(os.environ.get("PREFETCH_DETAILS_EN", "6"))
-PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "15"))
+PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "12"))
 PREFETCH_CHAPTERS_EN = int(os.environ.get("PREFETCH_CHAPTERS_EN", "3"))
 WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "60"))
-AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "8"))
+AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "6"))
 FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
 
 DETAIL_TTL_AR_SEC = 86400  # 24 ساعة للأعمال العربية
@@ -44,7 +53,6 @@ CF_SOURCES = [
     {"id": "aquamanga_en", "base": "https://aquamanga.io", "engine": "madara", "lang": "en"},
     {"id": "mangaeclipse_en", "base": "https://mangaeclipse.com", "engine": "madara", "lang": "en"},
     {"id": "yakshacomics_en", "base": "https://yakshacomics.com", "engine": "madara", "lang": "en"},
-    {"id": "rizzcomic_en", "base": "https://rizzfables.com", "engine": "themesia", "lang": "en"},
     {"id": "arenascan_en", "base": "https://arenascan.com", "engine": "themesia", "lang": "en"},
     {"id": "kingofshojo_en", "base": "https://kingofshojo.com", "engine": "themesia", "lang": "en"},
 ]
@@ -101,15 +109,116 @@ CALENDAR_DATE_EXTRACT_RE = re.compile(
     re.I,
 )
 
-_THREAD_LOCAL = threading.local()
+
+class SourceGuard:
+    """ينظم التزامن والتهدئة وإعادة استخدام الجلسات وقاطع الحماية لكل دومين بشكل مستقل"""
+
+    def __init__(self, source_id: str, concurrency: int, min_interval: float, cb_threshold: int):
+        self.source_id = source_id
+        self.semaphore = threading.Semaphore(max(1, concurrency))
+        self.sessions: queue.Queue = queue.Queue()
+        self.min_interval = max(0.0, min_interval)
+        self.cb_threshold = max(2, cb_threshold)
+        self._rate_lock = threading.Lock()
+        self._next_allowed = 0.0
+        self._cb_lock = threading.Lock()
+        self._consecutive_blocks = 0
+        self._tripped = False
+        self._trip_reason = ""
+
+    def is_tripped(self) -> bool:
+        with self._cb_lock:
+            return self._tripped
+
+    def trip_reason(self) -> str:
+        with self._cb_lock:
+            return self._trip_reason
+
+    def record_success(self) -> None:
+        with self._cb_lock:
+            self._consecutive_blocks = 0
+
+    def record_block(self, reason: str) -> None:
+        with self._cb_lock:
+            self._consecutive_blocks += 1
+            if self._consecutive_blocks >= self.cb_threshold and not self._tripped:
+                self._tripped = True
+                self._trip_reason = reason
+                print(f"[CB_OPEN] {self.source_id}: paused remaining jobs after {self._consecutive_blocks} blocks ({reason})")
+
+    def pace(self) -> None:
+        if self.min_interval <= 0:
+            return
+        with self._rate_lock:
+            now = time.monotonic()
+            wait = self._next_allowed - now
+            jitter = random.uniform(0.05, 0.25)
+            self._next_allowed = max(now, self._next_allowed) + self.min_interval + jitter
+        if wait > 0:
+            time.sleep(wait)
+
+    def acquire_session(self) -> requests.Session:
+        try:
+            return self.sessions.get_nowait()
+        except queue.Empty:
+            return requests.Session(impersonate="chrome")
+
+    def release_session(self, sess: requests.Session, discard: bool = False) -> None:
+        if discard:
+            try:
+                sess.close()
+            except Exception:
+                pass
+            return
+        self.sessions.put(sess)
 
 
-def get_thread_session() -> requests.Session:
-    sess = getattr(_THREAD_LOCAL, "session", None)
-    if sess is None:
-        sess = requests.Session(impersonate="chrome")
-        _THREAD_LOCAL.session = sess
-    return sess
+_GUARDS_LOCK = threading.Lock()
+_SOURCE_GUARDS: dict[str, SourceGuard] = {}
+_KNOWN_MANGA_URLS_LOCK = threading.Lock()
+_KNOWN_MANGA_URLS: dict[tuple[str, str], str] = {}
+
+
+def get_source_guard(source_id: str) -> SourceGuard:
+    with _GUARDS_LOCK:
+        g = _SOURCE_GUARDS.get(source_id)
+        if g is None:
+            g = SourceGuard(source_id, PER_HOST_CONCURRENCY, PER_HOST_MIN_INTERVAL_SEC, SOURCE_CB_THRESHOLD)
+            _SOURCE_GUARDS[source_id] = g
+        return g
+
+
+def remember_manga_url(source_id: str, slug: str, full_url: str) -> None:
+    if not source_id or not slug or not full_url:
+        return
+    with _KNOWN_MANGA_URLS_LOCK:
+        _KNOWN_MANGA_URLS[(source_id, slug)] = full_url
+
+
+def lookup_manga_url(source_id: str, slug: str) -> str:
+    with _KNOWN_MANGA_URLS_LOCK:
+        return _KNOWN_MANGA_URLS.get((source_id, slug), "")
+
+
+def interleave_by_source(jobs: list, key_fn) -> list:
+    """توزيع دائري للمهام بين المصادر لمنع ضرب نفس الدومين بطلبات متتالية"""
+    buckets: dict[str, list] = defaultdict(list)
+    order: list[str] = []
+    for job in jobs:
+        k = key_fn(job)
+        if k not in buckets:
+            order.append(k)
+        buckets[k].append(job)
+
+    interleaved = []
+    active = True
+    while active:
+        active = False
+        for k in order:
+            if buckets[k]:
+                interleaved.append(buckets[k].pop(0))
+                active = True
+    return interleaved
 
 
 def browser_headers(referer: str) -> dict[str, str]:
@@ -174,7 +283,6 @@ def get_text_without_badges(el) -> str:
 
 
 def extract_non_link_text(container, exclude_el) -> str:
-    """استخراج النص الموجود داخل صف الفصل خارج رابط <a> (يلتقط التواريخ غير المغلّفة بكلاس)"""
     if not container:
         return ""
     parts: list[str] = []
@@ -294,7 +402,7 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
             except Exception:
                 pass
 
-    # 3. تواريخ نسبية — ربط الرقم بوحدة الزمن مباشرة لمنع الخلط مع أي أرقام زائدة
+    # 3. تواريخ نسبية
     rel_clean = re.sub(r"\b\d{1,3}(?:,\d{3})+\b", " ", lower)
     rel_clean = re.sub(r"\s+", " ", rel_clean).strip()
 
@@ -458,13 +566,15 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
         link_a = title_a or card.select_one("a[href*='/manga/'], a[href*='/series/'], a[href*='/webtoon/']")
         if not link_a or not link_a.get("href"):
             continue
-        m = re.search(r"/(?:manga|series|webtoon)/([^/?#]+)", link_a["href"], re.I)
+        raw_href = str(link_a["href"]).strip()
+        m = re.search(r"/(?:manga|series|webtoon)/([^/?#]+)", raw_href, re.I)
         if not m:
             continue
         slug = m.group(1).strip()
         if not slug or slug in ("page", "feed") or slug in seen:
             continue
         seen.add(slug)
+        remember_manga_url(source_id, slug, urljoin(base_url + "/", raw_href))
 
         title = extract_clean_title(card, title_a, link_a, slug)
         if is_cf_blocked("", title):
@@ -554,13 +664,15 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
         link_a = card.select_one(".luf a[href*='/series/'], .luf a[href*='/manga/'], .bsx a[href], a[href*='/series/'], a[href*='/manga/'], a")
         if not link_a or not link_a.get("href"):
             continue
-        m = re.search(r"/(?:series|manga)/([^/?#]+)", link_a["href"], re.I)
+        raw_href = str(link_a["href"]).strip()
+        m = re.search(r"/(?:series|manga)/([^/?#]+)", raw_href, re.I)
         if not m:
             continue
         slug = m.group(1).strip()
         if not slug or slug in ("add", "search", "series", "manga", "page") or slug in seen:
             continue
         seen.add(slug)
+        remember_manga_url(source_id, slug, urljoin(base_url + "/", raw_href))
 
         title = extract_clean_title(card, title_el, link_a, slug)
         if is_cf_blocked("", title):
@@ -625,7 +737,6 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                 "support_source_id": source_id,
             })
 
-        # دعم بطاقات .bs التي تضع رقم الفصل والتاريخ في .epxs / .epxdate بدلاً من .luf li
         if not chapters:
             epxs = card.select_one(".epxs")
             ep_txt = epxs.get_text(" ", strip=True) if epxs else ""
@@ -669,13 +780,15 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
         link_a = title_a or card.select_one("a[href*='/manga/']")
         if not link_a or not link_a.get("href"):
             continue
-        m = re.search(r"/manga/([^/?#]+)", link_a["href"], re.I)
+        raw_href = str(link_a["href"]).strip()
+        m = re.search(r"/manga/([^/?#]+)", raw_href, re.I)
         if not m:
             continue
         slug = m.group(1).strip()
         if not slug or slug in seen:
             continue
         seen.add(slug)
+        remember_manga_url(source_id, slug, urljoin(base_url + "/", raw_href))
 
         title = extract_clean_title(card, title_a, link_a, slug)
         if is_cf_blocked("", title):
@@ -872,6 +985,7 @@ def parse_chapter_rows_from_soup(
 
 
 def fetch_all_madara_chapters(
+    guard: SourceGuard,
     session,
     base: str,
     manga_url: str,
@@ -883,13 +997,29 @@ def fetch_all_madara_chapters(
     manga_id: str,
 ) -> list[dict]:
     madara_selectors = "li.wp-manga-chapter, .version-chap li, .listing-chapters_wrap li"
+
+    # 1. افحص الفصول المدمجة في HTML أولاً لتوفير طلب POST إضافي وتفادي إثارة Cloudflare
+    inline_chs = parse_chapter_rows_from_soup(
+        soup,
+        ".version-chap li.wp-manga-chapter, .listing-chapters_wrap li.wp-manga-chapter",
+        source_id,
+        lang,
+        now_ms,
+        manga_id,
+    )
+    if inline_chs:
+        return inline_chs
+
     ajax_headers = {
         "Referer": manga_url,
         "X-Requested-With": "XMLHttpRequest",
+        "Accept": "*/*",
         "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
     }
 
+    # 2. إذا كانت الفصول تُحمَّل بـ AJAX فقط، أرسل طلب /ajax/chapters/ مع التهدئة
     try:
+        guard.pace()
         r_ajax = session.post(
             manga_url.rstrip("/") + "/ajax/chapters/",
             headers=ajax_headers,
@@ -917,6 +1047,7 @@ def fetch_all_madara_chapters(
 
     if post_id:
         try:
+            guard.pace()
             r_wp = session.post(
                 f"{base}/wp-admin/admin-ajax.php",
                 headers=ajax_headers,
@@ -939,106 +1070,149 @@ def fetch_all_madara_chapters(
     return parse_chapter_rows_from_soup(soup, madara_selectors, source_id, lang, now_ms, manga_id)
 
 
-def prefetch_detail_entry(src: dict, item: dict) -> dict | None:
+def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]:
+    """يعيد (source_id, entry_or_None, status_tag)"""
+    sid = src["id"]
     manga_id = (item.get("id") or "").strip().strip("/")
     if not manga_id:
-        return None
+        return sid, None, "invalid"
+
+    guard = get_source_guard(sid)
+    if guard.is_tripped():
+        return sid, None, "cb_skipped"
 
     t0 = time.time()
     base = src["base"].rstrip("/")
     eng = src["engine"]
-    lang = src.get("lang") or ("en" if src["id"].endswith("_en") else "ar")
+    lang = src.get("lang") or ("en" if sid.endswith("_en") else "ar")
     now_ms = int(t0 * 1000)
 
-    candidate_urls = (
+    known_url = lookup_manga_url(sid, manga_id)
+    default_urls = (
         [f"{base}/series/{manga_id}/", f"{base}/manga/{manga_id}/"]
         if eng == "themesia"
         else [f"{base}/manga/{manga_id}/", f"{base}/series/{manga_id}/"]
     )
+    candidate_urls: list[str] = []
+    for u in ([known_url] if known_url else []) + default_urls:
+        if u and u not in candidate_urls:
+            candidate_urls.append(u)
 
-    session = get_thread_session()
     html_text = ""
     final_manga_url = candidate_urls[0]
+    last_reason = "http_err"
+    saw_cf_block = False
 
-    for cand_url in candidate_urls:
+    with guard.semaphore:
+        if guard.is_tripped():
+            return sid, None, "cb_skipped"
+
+        session = guard.acquire_session()
+        discard_session = False
         try:
-            r = session.get(
-                cand_url,
-                headers=browser_headers(f"{base}/"),
-                timeout=DETAIL_TIMEOUT_SEC,
+            for cand_url in candidate_urls:
+                try:
+                    guard.pace()
+                    r = session.get(
+                        cand_url,
+                        headers=browser_headers(f"{base}/"),
+                        timeout=DETAIL_TIMEOUT_SEC,
+                    )
+                    if r.status_code == 200 and r.text and not is_cf_blocked(r.text):
+                        html_text = r.text
+                        final_manga_url = str(getattr(r, "url", cand_url) or cand_url)
+                        break
+                    if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
+                        saw_cf_block = True
+                        last_reason = f"cf_{r.status_code}"
+                        discard_session = True
+                        break
+                    last_reason = f"http_{r.status_code}"
+                    if r.status_code != 404:
+                        break
+                except Exception as e:
+                    saw_cf_block = True
+                    last_reason = f"err_{type(e).__name__}"
+                    discard_session = True
+                    break
+
+            if not html_text:
+                if saw_cf_block:
+                    guard.record_block(last_reason)
+                return sid, None, last_reason
+
+            soup = BeautifulSoup(html_text, "html.parser")
+            title, cover, desc, status, genres = extract_detail_metadata(
+                soup, base, str(item.get("title") or manga_id), item.get("cover"), manga_id
             )
-            if r.status_code == 200 and r.text and not is_cf_blocked(r.text):
-                html_text = r.text
-                final_manga_url = str(getattr(r, "url", cand_url) or cand_url)
-                break
-        except Exception:
-            continue
+            if is_cf_blocked("", title):
+                guard.record_block("cf_title")
+                return sid, None, "cf_title"
 
-    if not html_text:
-        return None
+            if eng == "madara":
+                chapters = fetch_all_madara_chapters(
+                    guard, session, base, final_manga_url, html_text, soup, sid, lang, now_ms, manga_id
+                )
+            elif eng == "themesia":
+                chapters = parse_chapter_rows_from_soup(
+                    soup,
+                    "#chapterlist li, .eplister li, ul.clstyle li, .bxcl li",
+                    sid,
+                    lang,
+                    now_ms,
+                    manga_id,
+                )
+            else:
+                chapters = parse_chapter_rows_from_soup(
+                    soup,
+                    ".chapter-list a, .chapters-list a, .chapters a[href], a[href*='/chapter'], a[href*='/manga/']",
+                    sid,
+                    lang,
+                    now_ms,
+                    manga_id,
+                )
 
-    soup = BeautifulSoup(html_text, "html.parser")
-    title, cover, desc, status, genres = extract_detail_metadata(
-        soup, base, str(item.get("title") or manga_id), item.get("cover"), manga_id
-    )
-    if is_cf_blocked("", title):
-        return None
+            if not chapters:
+                return sid, None, "no_chapters"
 
-    if eng == "madara":
-        chapters = fetch_all_madara_chapters(
-            session, base, final_manga_url, html_text, soup, src["id"], lang, now_ms, manga_id
-        )
-    elif eng == "themesia":
-        chapters = parse_chapter_rows_from_soup(
-            soup,
-            "#chapterlist li, .eplister li, ul.clstyle li, .bxcl li",
-            src["id"],
-            lang,
-            now_ms,
-            manga_id,
-        )
-    else:
-        chapters = parse_chapter_rows_from_soup(
-            soup,
-            ".chapter-list a, .chapters-list a, a[href*='/chapter'], a[href*='/manga/']",
-            src["id"],
-            lang,
-            now_ms,
-            manga_id,
-        )
-
-    if not chapters:
-        return None
-
-    ms = int((time.time() - t0) * 1000)
-    return {
-        "source_id": src["id"],
-        "action": "detail",
-        "params": {"id": manga_id},
-        "ttl_sec": DETAIL_TTL_AR_SEC if lang == "ar" else DETAIL_TTL_EN_SEC,
-        "data": {
-            "ok": True,
-            "source_id": src["id"],
-            "latency_ms": ms,
-            "detail": {
-                "id": manga_id,
-                "title": title,
-                "cover": cover,
-                "description": desc,
-                "status": status,
-                "genres": genres,
-            },
-            "chapters": chapters,
-            "count": len(chapters),
-            "synced_by": "github_actions_detail_prefetch",
-        },
-    }
+            guard.record_success()
+            ms = int((time.time() - t0) * 1000)
+            entry = {
+                "source_id": sid,
+                "action": "detail",
+                "params": {"id": manga_id},
+                "ttl_sec": DETAIL_TTL_AR_SEC if lang == "ar" else DETAIL_TTL_EN_SEC,
+                "data": {
+                    "ok": True,
+                    "source_id": sid,
+                    "latency_ms": ms,
+                    "detail": {
+                        "id": manga_id,
+                        "title": title,
+                        "cover": cover,
+                        "description": desc,
+                        "status": status,
+                        "genres": genres,
+                    },
+                    "chapters": chapters,
+                    "count": len(chapters),
+                    "synced_by": "github_actions_detail_prefetch",
+                },
+            }
+            return sid, entry, "ok"
+        finally:
+            guard.release_session(session, discard=discard_session)
 
 
 def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
+    sid = src["id"]
     rel_id = (ch.get("id") or "").strip().strip("/")
     manga_id = (item.get("id") or "").strip().strip("/")
     if not rel_id or not manga_id:
+        return None
+
+    guard = get_source_guard(sid)
+    if guard.is_tripped():
         return None
 
     base = src["base"].rstrip("/")
@@ -1067,93 +1241,117 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
             f"{base}/{clean_rel}/",
         ]
 
-    session = get_thread_session()
-    for ch_url in candidate_urls:
+    with guard.semaphore:
+        if guard.is_tripped():
+            return None
+        session = guard.acquire_session()
+        discard_session = False
         try:
-            r = session.get(
-                ch_url,
-                headers=browser_headers(f"{base}/"),
-                timeout=CHAPTER_TIMEOUT_SEC,
-            )
-            if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
-                continue
-            pages = extract_chapter_page_urls(r.text, base, eng)
-            if len(pages) >= 2:
-                return {
-                    "source_id": src["id"],
-                    "action": "pages",
-                    "params": {"id": manga_id, "chapter_id": rel_id, "page": "1"},
-                    "ttl_sec": PAGES_TTL_SEC,
-                    "data": {
-                        "ok": True,
-                        "pages": pages,
-                        "count": len(pages),
-                        "synced_by": "github_actions_prefetch",
-                    },
-                }
-        except Exception:
-            continue
-    return None
+            for ch_url in candidate_urls:
+                try:
+                    guard.pace()
+                    r = session.get(
+                        ch_url,
+                        headers=browser_headers(f"{base}/"),
+                        timeout=CHAPTER_TIMEOUT_SEC,
+                    )
+                    if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
+                        guard.record_block(f"pages_cf_{r.status_code}")
+                        discard_session = True
+                        return None
+                    if r.status_code != 200 or not r.text:
+                        continue
+                    pages = extract_chapter_page_urls(r.text, base, eng)
+                    if len(pages) >= 2:
+                        guard.record_success()
+                        return {
+                            "source_id": sid,
+                            "action": "pages",
+                            "params": {"id": manga_id, "chapter_id": rel_id, "page": "1"},
+                            "ttl_sec": PAGES_TTL_SEC,
+                            "data": {
+                                "ok": True,
+                                "pages": pages,
+                                "count": len(pages),
+                                "synced_by": "github_actions_prefetch",
+                            },
+                        }
+                except Exception:
+                    discard_session = True
+                    continue
+            return None
+        finally:
+            guard.release_session(session, discard=discard_session)
 
 
 def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
     t0 = time.time()
+    sid = src["id"]
     base = src["base"].rstrip("/")
     eng = src["engine"]
-    lang = src.get("lang") or ("en" if src["id"].endswith("_en") else "ar")
-    now_ms = int(time.time() * 1000)
-    session = get_thread_session()
+    lang = src.get("lang") or ("en" if sid.endswith("_en") else "ar")
+    now_ms = int(t0 * 1000)
+    guard = get_source_guard(sid)
 
     if eng == "mangatik":
         candidate_urls = [f"{base}/latest", f"{base}/"]
     elif eng == "madara":
-        # مسار /manga/?m_orderby=latest بديل فوري لو الصفحة الرئيسية / فارغة أو غيّرت قالبها
         candidate_urls = [f"{base}/", f"{base}/manga/?m_orderby=latest"]
     else:
         candidate_urls = [f"{base}/", f"{base}/manga/?order=update"]
 
     last_diag = ""
-    for url in candidate_urls:
+    with guard.semaphore:
+        session = guard.acquire_session()
+        discard_session = False
         try:
-            r = session.get(
-                url,
-                headers=browser_headers(f"{base}/"),
-                timeout=SOURCE_TIMEOUT_SEC,
-            )
-            ms = int((time.time() - t0) * 1000)
-            if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
-                last_diag = f"HTTP {r.status_code} blocked={is_cf_blocked(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
-                continue
+            for url in candidate_urls:
+                try:
+                    guard.pace()
+                    r = session.get(
+                        url,
+                        headers=browser_headers(f"{base}/"),
+                        timeout=SOURCE_TIMEOUT_SEC,
+                    )
+                    ms = int((time.time() - t0) * 1000)
+                    if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
+                        last_diag = f"HTTP {r.status_code} blocked={is_cf_blocked(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
+                        if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
+                            discard_session = True
+                        continue
 
-            if eng == "madara":
-                parsed = parse_madara(r.text, base, src["id"], lang, now_ms)
-            elif eng == "themesia":
-                parsed = parse_themesia(r.text, base, src["id"], lang, now_ms)
-            else:
-                parsed = parse_mangatik(r.text, base, src["id"], lang, now_ms)
+                    if eng == "madara":
+                        parsed = parse_madara(r.text, base, sid, lang, now_ms)
+                    elif eng == "themesia":
+                        parsed = parse_themesia(r.text, base, sid, lang, now_ms)
+                    else:
+                        parsed = parse_mangatik(r.text, base, sid, lang, now_ms)
 
-            if parsed:
-                dated = sum(1 for it in parsed if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
-                if dated == 0:
-                    sample_pub = ((parsed[0].get("latest_chapters") or [{}])[0]).get("publish_at", "")
-                    print(f"[DATE_DIAG] {src['id']}: 0/{len(parsed)} dated | sample_pub={sample_pub!r} | first_title={parsed[0].get('title', '')!r}")
-                return src["id"], parsed, ms
+                    if parsed:
+                        guard.record_success()
+                        return sid, parsed, ms
 
-            last_diag = f"HTTP 200 0_cards len={len(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
-        except Exception as e:
-            last_diag = f"ERR {type(e).__name__}: {str(e)[:120]}"
+                    last_diag = f"HTTP 200 0_cards len={len(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
+                except Exception as e:
+                    discard_session = True
+                    last_diag = f"ERR {type(e).__name__}: {str(e)[:120]}"
+        finally:
+            guard.release_session(session, discard=discard_session)
 
     ms = int((time.time() - t0) * 1000)
-    print(f"[DIAG] {src['id']} ({ms}ms): {last_diag}")
-    return src["id"], [], ms
+    print(f"[DIAG] {sid} ({ms}ms): {last_diag}")
+    return sid, [], ms
 
 
 def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
-    """سحب صفحة دوّارة من كتالوج الأشهر للمصادر العربية فقط لتوسيع الكاش تدريجياً"""
+    sid = src["id"]
+    guard = get_source_guard(sid)
+    if guard.is_tripped():
+        return sid, []
+
     base = src["base"].rstrip("/")
     eng = src["engine"]
     now_ms = int(time.time() * 1000)
-    session = get_thread_session()
 
     if eng == "madara":
         urls = [f"{base}/manga/page/{page_num}/?m_orderby=views", f"{base}/page/{page_num}/"]
@@ -1162,30 +1360,39 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
     else:
         urls = [f"{base}/latest?page={page_num}"]
 
-    for url in urls:
+    with guard.semaphore:
+        session = guard.acquire_session()
+        discard_session = False
         try:
-            r = session.get(
-                url,
-                headers=browser_headers(f"{base}/"),
-                timeout=SOURCE_TIMEOUT_SEC,
-            )
-            if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
-                continue
-            if eng == "madara":
-                items = parse_madara(r.text, base, src["id"], "ar", now_ms)
-            elif eng == "themesia":
-                items = parse_themesia(r.text, base, src["id"], "ar", now_ms)
-            else:
-                items = parse_mangatik(r.text, base, src["id"], "ar", now_ms)
-            if items:
-                return src["id"], items
-        except Exception:
-            continue
-    return src["id"], []
+            for url in urls:
+                try:
+                    guard.pace()
+                    r = session.get(
+                        url,
+                        headers=browser_headers(f"{base}/"),
+                        timeout=SOURCE_TIMEOUT_SEC,
+                    )
+                    if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
+                        if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
+                            discard_session = True
+                        continue
+                    if eng == "madara":
+                        items = parse_madara(r.text, base, sid, "ar", now_ms)
+                    elif eng == "themesia":
+                        items = parse_themesia(r.text, base, sid, "ar", now_ms)
+                    else:
+                        items = parse_mangatik(r.text, base, sid, "ar", now_ms)
+                    if items:
+                        return sid, items
+                except Exception:
+                    discard_session = True
+                    continue
+            return sid, []
+        finally:
+            guard.release_session(session, discard=discard_session)
 
 
 def fetch_ar_warm_queue(poster, api_key: str, limit: int) -> list[dict]:
-    """جلب قائمة الأعمال العربية المطلوبة في البحث أو التي فشلت بـ Cloudflare لتسخين تفاصيلها"""
     if limit <= 0:
         return []
     try:
@@ -1201,7 +1408,6 @@ def fetch_ar_warm_queue(poster, api_key: str, limit: int) -> list[dict]:
 
 
 def fetch_fresh_details_map(poster, api_key: str, min_remaining_sec: int) -> dict[str, dict]:
-    """جلب خريطة الأعمال التي لا تزال تفاصيلها سارية في catalog_index لتخطي إعادة سحبها"""
     try:
         url = f"{API_ENDPOINT}?action=fresh_details&min_remaining={max(0, min_remaining_sec)}"
         r = poster.get(url, headers=api_auth_headers(api_key), timeout=12)
@@ -1235,7 +1441,6 @@ def build_merged_feed(
     primary_id: str,
     src_map: dict[str, dict],
 ) -> tuple[list[dict], str]:
-    """تدعيم أعمال المصدر الأساسي بالمصادر الداعمة مع بديل تلقائي إذا حُظر المصدر الأساسي"""
     primary_lang = (src_map.get(primary_id) or {}).get("lang", "ar")
     effective_primary = primary_id
 
@@ -1344,7 +1549,6 @@ def post_ingest_batches(
 
 
 def warm_home_feeds(poster, api_key: str) -> None:
-    """إعادة تسخين كاش home_feed (عربي وإنجليزي) فور انتهاء الـ ingest ليكون جاهزاً لأول مستخدم"""
     headers = api_auth_headers(api_key)
     for lang in ("ar", "en"):
         try:
@@ -1418,9 +1622,10 @@ def main():
         post_ingest_batches(poster, ingest_url, API_KEY, early_entries, batch_size=25, tag="EARLY_INGEST")
         warm_home_feeds(poster, API_KEY)
 
-    # 2. تجهيز وظائف تسخين التفاصيل والصفحات والكتالوج في الخلفية
+    # 2. تجهيز وظائف تسخين التفاصيل والصفحات مع سقف آمن لكل مصدر في الدورة
     bg_entries: list[dict] = []
     detail_jobs: list[tuple[dict, dict]] = []
+    detail_count_by_src: dict[str, int] = defaultdict(int)
     seen_detail_keys: set[tuple[str, str]] = set()
     skipped_fresh_keys: set[tuple[str, str]] = set()
     prefetch_jobs: list[tuple[dict, dict, dict]] = []
@@ -1428,19 +1633,24 @@ def main():
     ar_priority_chapters_set: set[tuple[str, str]] = set()
 
     def add_detail_job(s_obj: dict, m_obj: dict) -> bool:
+        sid = s_obj["id"]
         m_id = (m_obj.get("id") or "").strip().strip("/")
         if not m_id:
             return False
-        key = (s_obj["id"], m_id)
+        key = (sid, m_id)
         if key in seen_detail_keys:
             return False
         seen_detail_keys.add(key)
 
         in_ch = str(m_obj.get("latest_chapter") or "")
-        if should_skip_fresh_detail(fresh_details_map, s_obj["id"], m_id, in_ch):
+        if should_skip_fresh_detail(fresh_details_map, sid, m_id, in_ch):
             skipped_fresh_keys.add(key)
             return False
 
+        if detail_count_by_src[sid] >= MAX_DETAIL_JOBS_PER_SOURCE:
+            return False
+
+        detail_count_by_src[sid] += 1
         detail_jobs.append((s_obj, m_obj))
         return True
 
@@ -1518,23 +1728,27 @@ def main():
                         expanded_added += 1
         print(f"[AR_EXPAND] Page {rot_page}: queued {expanded_added} additional popular AR works")
 
+    # توزيع دائري للمهام بين المصادر لتفادي إغراق أي دومين واحد
+    detail_jobs = interleave_by_source(detail_jobs, lambda pair: pair[0]["id"])
+
     print(
         f"[PLAN] detail_jobs={len(detail_jobs)} | skipped_fresh={len(skipped_fresh_keys)} | initial_page_jobs={len(prefetch_jobs)}"
     )
 
     # 5. سحب تفاصيل الأعمال وقوائم الفصول الكاملة (action=detail)
     if detail_jobs:
+        src_stats: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        details_ok = 0
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             d_futures = [pool.submit(prefetch_detail_entry, s_obj, m_obj) for s_obj, m_obj in detail_jobs]
-            details_ok = 0
             for df in as_completed(d_futures):
-                d_entry = df.result()
+                d_sid, d_entry, status_tag = df.result()
+                src_stats[d_sid][status_tag] += 1
                 if not d_entry:
                     continue
                 bg_entries.append(d_entry)
                 details_ok += 1
 
-                d_sid = d_entry["source_id"]
                 d_mid = d_entry["params"]["id"]
                 if (d_sid, d_mid) in ar_priority_chapters_set and d_sid in src_map:
                     d_chs = (d_entry.get("data") or {}).get("chapters") or []
@@ -1543,10 +1757,15 @@ def main():
                         add_page_job(src_map[d_sid], stub_item, d_chs[0])
                         if len(d_chs) > 1:
                             add_page_job(src_map[d_sid], stub_item, d_chs[-1])
-            print(f"[DETAILS] Cached {details_ok}/{len(detail_jobs)} full manga chapter lists")
 
-    # 6. سحب روابط صفحات الفصول (action=pages)
+        print(f"[DETAILS] Cached {details_ok}/{len(detail_jobs)} full manga chapter lists")
+        for s_key in sorted(src_stats.keys()):
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(src_stats[s_key].items()))
+            print(f"[DETAILS_BY_SRC] {s_key}: {summary}")
+
+    # 6. سحب روابط صفحات الفصول (action=pages) بتوزيع دائري
     if prefetch_jobs:
+        prefetch_jobs = interleave_by_source(prefetch_jobs, lambda tri: tri[0]["id"])
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             p_futures = [pool.submit(prefetch_chapter_entry, s_obj, m_obj, c_obj) for s_obj, m_obj, c_obj in prefetch_jobs]
             prefetched = 0
