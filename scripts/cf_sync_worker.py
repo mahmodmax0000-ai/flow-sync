@@ -53,6 +53,7 @@ CF_SOURCES = [
     {"id": "aquamanga_en", "base": "https://aquamanga.io", "engine": "madara", "lang": "en"},
     {"id": "mangaeclipse_en", "base": "https://mangaeclipse.com", "engine": "madara", "lang": "en"},
     {"id": "yakshacomics_en", "base": "https://yakshacomics.com", "engine": "madara", "lang": "en"},
+    {"id": "linkmanga_en", "base": "https://linkmanga.com", "engine": "madara", "lang": "en"},
     {"id": "arenascan_en", "base": "https://arenascan.com", "engine": "themesia", "lang": "en"},
     {"id": "kingofshojo_en", "base": "https://kingofshojo.com", "engine": "themesia", "lang": "en"},
 ]
