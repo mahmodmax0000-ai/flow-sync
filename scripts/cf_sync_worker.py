@@ -58,7 +58,8 @@ CF_BLOCK_SIGNATURES = (
     "just a moment", "attention required", "access denied",
     "cf-browser-verification", "checking your browser",
     "error 1020", "error 1015", "you have been blocked",
-    "challenge-platform", "403 forbidden"
+    "challenge-platform", "403 forbidden", "enable javascript and cookies to continue",
+    "verify you are human"
 )
 BADGE_TITLES = {
     "hot", "new", "up", "end", "top", "raw", "vip", "pro", "best",
@@ -67,7 +68,6 @@ BADGE_TITLES = {
 }
 BADGE_CLASS_MARKERS = ("badge", "c-new-tag", "manga-title-badges", "new-tag", "hot-tag", "status-tag")
 
-# فلتر دقيق يمنع أيقونات new.gif / hot.gif والقوالب بدون رفض روابط wp-content/uploads/
 BAD_IMG_PATTERNS = re.compile(
     r"(?:blank|loading|loader|spinner|spacer|new|hot|1x1)\.gif"
     r"|dflazy|favicon|cropped-icon|site[-_]?logo|emoji"
@@ -75,11 +75,17 @@ BAD_IMG_PATTERNS = re.compile(
     re.I,
 )
 AR_MONTHS = {
+    "كانون الثاني": "January", "تشرين الأول": "October", "تشرين الاول": "October",
+    "تشرين الثاني": "November", "كانون الأول": "December", "كانون الاول": "December",
     "يناير": "January", "فبراير": "February", "مارس": "March",
     "أبريل": "April", "ابريل": "April", "مايو": "May", "يونيو": "June",
     "يوليو": "July", "أغسطس": "August", "اغسطس": "August",
     "سبتمبر": "September", "أكتوبر": "October", "اكتوبر": "October",
-    "نوفمبر": "November", "ديسمبر": "December", "،": ",",
+    "نوفمبر": "November", "ديسمبر": "December",
+    "شباط": "February", "آذار": "March", "اذار": "March",
+    "نيسان": "April", "أيار": "May", "ايار": "May", "حزيران": "June",
+    "تموز": "July", "آب": "August", "اب": "August", "أيلول": "September", "ايلول": "September",
+    "،": ",",
 }
 AR_MONTH_REGEX = "|".join(re.escape(k) for k in AR_MONTHS if k != "،")
 TRAILING_VIEWS_REL_RE = re.compile(
@@ -106,6 +112,15 @@ def get_thread_session() -> requests.Session:
     return sess
 
 
+def browser_headers(referer: str) -> dict[str, str]:
+    return {
+        "Referer": referer,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+        "Upgrade-Insecure-Requests": "1",
+    }
+
+
 def api_auth_headers(api_key: str, json_body: bool = False) -> dict[str, str]:
     headers = {"X-MangaFlow-Key": api_key}
     if json_body:
@@ -113,8 +128,13 @@ def api_auth_headers(api_key: str, json_body: bool = False) -> dict[str, str]:
     return headers
 
 
+def extract_page_title(html: str) -> str:
+    m = re.search(r"<title[^>]*>(.*?)</title>", (html or "")[:12000], re.I | re.S)
+    return re.sub(r"\s+", " ", m.group(1)).strip()[:90] if m else ""
+
+
 def is_cf_blocked(html: str, title: str = "") -> bool:
-    blob = f"{title} {(html or '')[:5000]}".lower()
+    blob = f"{title} {(html or '')[:6000]}".lower()
     return any(sig in blob for sig in CF_BLOCK_SIGNATURES)
 
 
@@ -153,6 +173,27 @@ def get_text_without_badges(el) -> str:
     return re.sub(r"\s+", " ", " ".join(parts)).strip()
 
 
+def extract_non_link_text(container, exclude_el) -> str:
+    """استخراج النص الموجود داخل صف الفصل خارج رابط <a> (يلتقط التواريخ غير المغلّفة بكلاس)"""
+    if not container:
+        return ""
+    parts: list[str] = []
+    for node in container.descendants:
+        if isinstance(node, str):
+            cur = getattr(node, "parent", None)
+            inside_excluded = False
+            while cur is not None and cur is not container:
+                if cur is exclude_el:
+                    inside_excluded = True
+                    break
+                cur = getattr(cur, "parent", None)
+            if not inside_excluded:
+                txt = node.strip()
+                if txt:
+                    parts.append(txt)
+    return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+
 def extract_clean_title(card, title_el, link_el, slug: str) -> str:
     candidates: list[str] = []
     if title_el is not None:
@@ -185,15 +226,12 @@ def clean_date_label(label: str | None) -> str:
     s = re.sub(r"\s+", " ", label.strip())
     if not s or is_badge_title(s):
         return ""
-    # إزالة أرقام المشاهدات الملتصقة بنهاية التواريخ النسبية مثل "منذ يومين 1,380"
     s = TRAILING_VIEWS_REL_RE.sub(r"\1", s).strip()
-    # إذا كان يحتوي على تاريخ تقويمي مع رقم مشاهدات في النهاية مثل "6 ديسمبر، 2026 76"
     m_cal = CALENDAR_DATE_EXTRACT_RE.search(s.translate(ARABIC_DIGITS))
     if m_cal:
         m_orig = CALENDAR_DATE_EXTRACT_RE.search(s)
         if m_orig:
             return m_orig.group(1).strip()
-    # إزالة أي أرقام مشاهدات مفصولة بفاصلة مثل "1,380" أو "20,152"
     s = re.sub(r"\s+\d{1,3}(?:,\d{3})+$", "", s).strip()
     return s
 
@@ -267,6 +305,8 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
     age_ms = None
     if any(k in rel_clean for k in ("الآن", "الان", "just now", "moments ago", "a few seconds")):
         age_ms = 15_000
+    elif any(k in rel_clean for k in ("أقل من دقيقة", "اقل من دقيقة", "less than a minute")):
+        age_ms = 30_000
     elif (n := unit_num(r"(?:^|\s)(\d+)\s*(?:ثان|ثوان|sec|s\b)")) is not None:
         age_ms = max(1, n) * 1_000
     elif any(k in rel_clean for k in ("ثانية", "ثانيه", "a second", "second ago")):
@@ -407,7 +447,7 @@ def clean_chapter_rel_id(href: str) -> str:
 
 def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
-    cards = soup.select(".page-item-detail, article.aqua-manga-card")
+    cards = soup.select(".page-item-detail, .manga__item, .c-tabs-item__content, article.aqua-manga-card")
     items, seen = [], set()
 
     for idx, card in enumerate(cards):
@@ -432,7 +472,7 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
 
         chapters = []
         seen_ch = set()
-        for ch_row in card.select(".list-chapter .chapter-item, .aqua-manga-card__chapters li"):
+        for ch_row in card.select(".list-chapter .chapter-item, .manga__item .chapter-item, .aqua-manga-card__chapters li"):
             ch_a = ch_row.select_one("a[href]")
             if not ch_a:
                 continue
@@ -450,16 +490,19 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
             seen_ch.add(ch_num)
 
             date_candidates: list[str] = []
-            for sel in (".c-new-tag a[title]", ".post-on a[title]"):
+            for sel in (".c-new-tag a[title]", ".post-on a[title]", "a[title]"):
                 el = ch_row.select_one(sel)
-                if el and el.get("title"):
+                if el and el.get("title") and el is not ch_a:
                     date_candidates.append(str(el["title"]).strip())
             time_el = ch_row.select_one("time[datetime]")
             if time_el and time_el.get("datetime"):
                 date_candidates.append(str(time_el["datetime"]).strip())
-            post_on = ch_row.select_one(".post-on, .chapter-release-date, .aqua-manga-card__date")
+            post_on = ch_row.select_one(".post-on, .chapter-release-date, .aqua-manga-card__date, time")
             if post_on:
                 date_candidates.append(post_on.get_text(" ", strip=True))
+            non_link = extract_non_link_text(ch_row, ch_a)
+            if non_link:
+                date_candidates.append(non_link)
 
             ch_ts = 0
             pub_label = ""
@@ -507,8 +550,8 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
     items, seen = [], set()
 
     for idx, card in enumerate(cards):
-        title_el = card.select_one(".luf h4, .luf h3, h3, h4, .tt")
-        link_a = card.select_one(".luf a[href*='/series/'], .luf a[href*='/manga/'], a[href*='/series/'], a[href*='/manga/'], a")
+        title_el = card.select_one(".luf h4, .luf h3, .bigor .tt, h3, h4, .tt")
+        link_a = card.select_one(".luf a[href*='/series/'], .luf a[href*='/manga/'], .bsx a[href], a[href*='/series/'], a[href*='/manga/'], a")
         if not link_a or not link_a.get("href"):
             continue
         m = re.search(r"/(?:series|manga)/([^/?#]+)", link_a["href"], re.I)
@@ -541,9 +584,8 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                 continue
             seen_ch.add(ch_num)
 
-            # جمع مرشحات التاريخ الحقيقية وتجنّب التقاط span رقم الفصل داخل <a>
             date_candidates: list[str] = []
-            for sel in ("time[datetime]", ".dt", ".chapterdate", ".time", ".date", "i"):
+            for sel in ("time[datetime]", ".dt", ".chapterdate", ".time", ".date", ".epxdate", "i", "small"):
                 el = li.select_one(sel)
                 if el:
                     val = (el.get("datetime") or el.get("title") or el.get_text(" ", strip=True) or "").strip()
@@ -555,6 +597,9 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                 val = (sp.get("title") or sp.get_text(" ", strip=True) or "").strip()
                 if val:
                     date_candidates.append(val)
+            non_link = extract_non_link_text(li, ch_a)
+            if non_link:
+                date_candidates.append(non_link)
 
             ch_ts = 0
             time_lbl = ""
@@ -567,6 +612,8 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                     ch_ts = parsed
                     time_lbl = clean_cand
                     break
+            if not time_lbl and date_candidates:
+                time_lbl = clean_date_label(date_candidates[0])
 
             chapters.append({
                 "id": rel_id,
@@ -577,6 +624,26 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                 "added_timestamp_ms": ch_ts,
                 "support_source_id": source_id,
             })
+
+        # دعم بطاقات .bs التي تضع رقم الفصل والتاريخ في .epxs / .epxdate بدلاً من .luf li
+        if not chapters:
+            epxs = card.select_one(".epxs")
+            ep_txt = epxs.get_text(" ", strip=True) if epxs else ""
+            ch_num = extract_ch_num_str(ep_txt)
+            date_el = card.select_one(".epxdate, .date, time")
+            raw_dt = (date_el.get("datetime") or date_el.get("title") or date_el.get_text(" ", strip=True) or "").strip() if date_el else ""
+            time_lbl = clean_date_label(raw_dt)
+            ch_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
+            if ch_num:
+                chapters.append({
+                    "id": f"{slug}/chapter-{ch_num.replace('.', '-')}",
+                    "chapter": ch_num,
+                    "title": ep_txt or format_chapter_fallback_title(ch_num, lang),
+                    "language": lang,
+                    "publish_at": time_lbl,
+                    "added_timestamp_ms": ch_ts,
+                    "support_source_id": source_id,
+                })
 
         best_ts = max((c["added_timestamp_ms"] for c in chapters), default=0)
         latest_ch = chapters[0]["chapter"] if chapters else ""
@@ -614,10 +681,24 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
         if is_cf_blocked("", title):
             continue
 
-        time_el = card.select_one("time, .chapter-time, .manga-time")
-        raw_time = (time_el.get("datetime") or time_el.get("title") or time_el.get_text(" ", strip=True) or "").strip() if time_el else ""
-        time_lbl = clean_date_label(raw_time)
-        card_ts = parse_relative_ts_ms(time_lbl, now_ms - idx * 500)
+        date_candidates: list[str] = []
+        for sel in ("time", ".chapter-time", ".manga-time", ".time", ".date", ".updated", "small", "span"):
+            for el in card.select(sel):
+                val = (el.get("datetime") or el.get("title") or el.get_text(" ", strip=True) or "").strip()
+                if val and len(val) <= 60:
+                    date_candidates.append(val)
+
+        card_ts = 0
+        time_lbl = ""
+        for cand in date_candidates:
+            clean_cand = clean_date_label(cand)
+            if not clean_cand:
+                continue
+            parsed = parse_relative_ts_ms(clean_cand, now_ms - idx * 500)
+            if parsed > 0:
+                card_ts = parsed
+                time_lbl = clean_cand
+                break
 
         chapters = []
         for ch_a in card.select("a[href*='/chapter'], a[href*='/manga/']"):
@@ -883,7 +964,7 @@ def prefetch_detail_entry(src: dict, item: dict) -> dict | None:
         try:
             r = session.get(
                 cand_url,
-                headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"},
+                headers=browser_headers(f"{base}/"),
                 timeout=DETAIL_TIMEOUT_SEC,
             )
             if r.status_code == 200 and r.text and not is_cf_blocked(r.text):
@@ -991,7 +1072,7 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
         try:
             r = session.get(
                 ch_url,
-                headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"},
+                headers=browser_headers(f"{base}/"),
                 timeout=CHAPTER_TIMEOUT_SEC,
             )
             if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
@@ -1022,28 +1103,49 @@ def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
     lang = src.get("lang") or ("en" if src["id"].endswith("_en") else "ar")
     now_ms = int(time.time() * 1000)
     session = get_thread_session()
-    try:
-        url = f"{base}/latest" if eng == "mangatik" else f"{base}/"
-        r = session.get(
-            url,
-            headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"},
-            timeout=SOURCE_TIMEOUT_SEC,
-        )
-        ms = int((time.time() - t0) * 1000)
-        if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
-            print(f"[SKIP] {src['id']}: HTTP {r.status_code} ({ms}ms)")
-            return src["id"], [], ms
-        if eng == "madara":
-            parsed = parse_madara(r.text, base, src["id"], lang, now_ms)
-        elif eng == "themesia":
-            parsed = parse_themesia(r.text, base, src["id"], lang, now_ms)
-        else:
-            parsed = parse_mangatik(r.text, base, src["id"], lang, now_ms)
-        return src["id"], parsed, ms
-    except Exception as e:
-        ms = int((time.time() - t0) * 1000)
-        print(f"[ERR] {src['id']} ({ms}ms): {e}")
-        return src["id"], [], ms
+
+    if eng == "mangatik":
+        candidate_urls = [f"{base}/latest", f"{base}/"]
+    elif eng == "madara":
+        # مسار /manga/?m_orderby=latest بديل فوري لو الصفحة الرئيسية / فارغة أو غيّرت قالبها
+        candidate_urls = [f"{base}/", f"{base}/manga/?m_orderby=latest"]
+    else:
+        candidate_urls = [f"{base}/", f"{base}/manga/?order=update"]
+
+    last_diag = ""
+    for url in candidate_urls:
+        try:
+            r = session.get(
+                url,
+                headers=browser_headers(f"{base}/"),
+                timeout=SOURCE_TIMEOUT_SEC,
+            )
+            ms = int((time.time() - t0) * 1000)
+            if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
+                last_diag = f"HTTP {r.status_code} blocked={is_cf_blocked(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
+                continue
+
+            if eng == "madara":
+                parsed = parse_madara(r.text, base, src["id"], lang, now_ms)
+            elif eng == "themesia":
+                parsed = parse_themesia(r.text, base, src["id"], lang, now_ms)
+            else:
+                parsed = parse_mangatik(r.text, base, src["id"], lang, now_ms)
+
+            if parsed:
+                dated = sum(1 for it in parsed if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
+                if dated == 0:
+                    sample_pub = ((parsed[0].get("latest_chapters") or [{}])[0]).get("publish_at", "")
+                    print(f"[DATE_DIAG] {src['id']}: 0/{len(parsed)} dated | sample_pub={sample_pub!r} | first_title={parsed[0].get('title', '')!r}")
+                return src["id"], parsed, ms
+
+            last_diag = f"HTTP 200 0_cards len={len(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
+        except Exception as e:
+            last_diag = f"ERR {type(e).__name__}: {str(e)[:120]}"
+
+    ms = int((time.time() - t0) * 1000)
+    print(f"[DIAG] {src['id']} ({ms}ms): {last_diag}")
+    return src["id"], [], ms
 
 
 def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
@@ -1064,7 +1166,7 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
         try:
             r = session.get(
                 url,
-                headers={"Referer": f"{base}/", "Accept-Language": "ar,en-US;q=0.9,en;q=0.8"},
+                headers=browser_headers(f"{base}/"),
                 timeout=SOURCE_TIMEOUT_SEC,
             )
             if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
@@ -1123,7 +1225,6 @@ def should_skip_fresh_detail(
         return False
     in_num = parse_ch_float(incoming_latest_ch)
     cached_num = parse_ch_float(str(info.get("latest_chapter") or ""))
-    # إذا نزل فصل أحدث فعلاً نعيد السحب فوراً لتحديث قائمة الفصول والصفحات
     if in_num >= 0.0 and cached_num >= 0.0 and in_num > cached_num + 0.001:
         return False
     return True
@@ -1208,7 +1309,14 @@ def build_merged_feed(
     return merged[:40], effective_primary
 
 
-def post_ingest_batches(poster, ingest_url: str, api_key: str, entries: list[dict], batch_size: int = 25) -> None:
+def post_ingest_batches(
+    poster,
+    ingest_url: str,
+    api_key: str,
+    entries: list[dict],
+    batch_size: int = 25,
+    tag: str = "INGEST",
+) -> None:
     total_batches = (len(entries) + batch_size - 1) // batch_size
     headers = api_auth_headers(api_key, json_body=True)
 
@@ -1226,13 +1334,13 @@ def post_ingest_batches(poster, ingest_url: str, api_key: str, entries: list[dic
                 if resp.status_code >= 500 and attempt == 1:
                     time.sleep(2.0)
                     continue
-                print(f"[INGEST {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text}")
+                print(f"[{tag} {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text}")
                 break
             except Exception as e:
                 if attempt == 1:
                     time.sleep(2.0)
                     continue
-                print(f"[INGEST {batch_num}/{total_batches}] ERR: {type(e).__name__}")
+                print(f"[{tag} {batch_num}/{total_batches}] ERR: {type(e).__name__}")
 
 
 def warm_home_feeds(poster, api_key: str) -> None:
@@ -1252,6 +1360,7 @@ def main():
         raise RuntimeError("Missing MANGAFLOW_API_KEY env var")
 
     poster = requests.Session(impersonate="chrome")
+    ingest_url = f"{API_ENDPOINT}?action=ingest"
     src_map = {s["id"]: s for s in CF_SOURCES}
     ar_sources = [s for s in CF_SOURCES if s.get("lang") == "ar"]
 
@@ -1272,7 +1381,45 @@ def main():
             dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
             print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
-    entries: list[dict] = []
+    # 1.5. الرفع المبكر للرئيسية (Early Ingest) لتسميع أحدث الفصول فوراً قبل سحب التفاصيل والصفحات
+    early_entries: list[dict] = []
+    for sid, items in results_by_source.items():
+        if not items or sid not in src_map:
+            continue
+        early_entries.append({
+            "source_id": sid,
+            "action": "feed",
+            "params": {"type": "latest", "page": "1"},
+            "ttl_sec": 3600,
+            "data": {
+                "ok": True,
+                "latency_ms": latency_by_source.get(sid, 0),
+                "items": items,
+                "synced_by": "github_actions_cf_worker",
+            },
+        })
+
+    merged_items, effective_primary = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID, src_map)
+    if merged_items:
+        early_entries.append({
+            "source_id": PRIMARY_SOURCE_ID,
+            "action": "feed",
+            "params": {"type": "merged_latest", "page": "1"},
+            "ttl_sec": 1800,
+            "data": {
+                "ok": True,
+                "primary_source": effective_primary,
+                "items": merged_items,
+                "synced_by": "github_actions_cf_worker_merged",
+            },
+        })
+
+    if early_entries:
+        post_ingest_batches(poster, ingest_url, API_KEY, early_entries, batch_size=25, tag="EARLY_INGEST")
+        warm_home_feeds(poster, API_KEY)
+
+    # 2. تجهيز وظائف تسخين التفاصيل والصفحات والكتالوج في الخلفية
+    bg_entries: list[dict] = []
     detail_jobs: list[tuple[dict, dict]] = []
     seen_detail_keys: set[tuple[str, str]] = set()
     skipped_fresh_keys: set[tuple[str, str]] = set()
@@ -1308,25 +1455,11 @@ def main():
         seen_page_keys.add(key)
         prefetch_jobs.append((s_obj, m_obj, c_obj))
 
-    # 2. تجهيز وظائف الكاش للرئيسية (موسّعة للعربي وخفيفة للإنجليزي مع تخطي الساري)
     for sid, items in results_by_source.items():
         if not items or sid not in src_map:
             continue
         s_obj = src_map[sid]
         is_ar = s_obj.get("lang") == "ar"
-
-        entries.append({
-            "source_id": sid,
-            "action": "feed",
-            "params": {"type": "latest", "page": "1"},
-            "ttl_sec": 3600,
-            "data": {
-                "ok": True,
-                "latency_ms": latency_by_source.get(sid, 0),
-                "items": items,
-                "synced_by": "github_actions_cf_worker",
-            },
-        })
 
         d_limit = PREFETCH_DETAILS_AR if is_ar else PREFETCH_DETAILS_EN
         c_limit = PREFETCH_CHAPTERS_AR if is_ar else PREFETCH_CHAPTERS_EN
@@ -1337,7 +1470,6 @@ def main():
         for idx_it, it in enumerate(items[:c_limit]):
             m_id = str(it.get("id") or "").strip().strip("/")
             chs = it.get("latest_chapters") or []
-            # سحب صفحات أحدث فصل فقط عند نزول فصل جديد أو غياب الكاش (مع ضمان أحدث 3 أعمال دائماً)
             if chs and (idx_it < 3 or (sid, m_id) not in skipped_fresh_keys):
                 add_page_job(s_obj, it, chs[0])
             if is_ar and m_id and (sid, m_id) not in skipped_fresh_keys:
@@ -1366,7 +1498,7 @@ def main():
                 c_sid, c_items = cf.result()
                 if not c_items or c_sid not in src_map:
                     continue
-                entries.append({
+                bg_entries.append({
                     "source_id": c_sid,
                     "action": "feed",
                     "params": {"type": "popular", "page": str(rot_page)},
@@ -1399,10 +1531,9 @@ def main():
                 d_entry = df.result()
                 if not d_entry:
                     continue
-                entries.append(d_entry)
+                bg_entries.append(d_entry)
                 details_ok += 1
 
-                # للأعمال العربية ذات الأولوية: تخزين الفصل الأول + الأحدث أيضاً لسرعة "ابدأ القراءة"
                 d_sid = d_entry["source_id"]
                 d_mid = d_entry["params"]["id"]
                 if (d_sid, d_mid) in ar_priority_chapters_set and d_sid in src_map:
@@ -1422,32 +1553,15 @@ def main():
             for pf in as_completed(p_futures):
                 p_entry = pf.result()
                 if p_entry:
-                    entries.append(p_entry)
+                    bg_entries.append(p_entry)
                     prefetched += 1
             print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} chapter page lists")
 
-    # 7. بناء القائمة المدمجة للمصدر الأساسي (مع بديل تلقائي عند تعذر الأساسي)
-    merged_items, effective_primary = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID, src_map)
-    if merged_items:
-        entries.append({
-            "source_id": PRIMARY_SOURCE_ID,
-            "action": "feed",
-            "params": {"type": "merged_latest", "page": "1"},
-            "ttl_sec": 1800,
-            "data": {
-                "ok": True,
-                "primary_source": effective_primary,
-                "items": merged_items,
-                "synced_by": "github_actions_cf_worker_merged",
-            },
-        })
-
-    if not entries:
-        print("No entries collected.")
+    if not bg_entries:
+        print("No background detail/page entries to ingest.")
         return
 
-    ingest_url = f"{API_ENDPOINT}?action=ingest"
-    post_ingest_batches(poster, ingest_url, API_KEY, entries, batch_size=25)
+    post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=25, tag="BG_INGEST")
     warm_home_feeds(poster, API_KEY)
 
 
