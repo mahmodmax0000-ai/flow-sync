@@ -1,13 +1,16 @@
 name: Sync Cloudflare Manga Sources
 
 on:
-  schedule:
-    - cron: "*/20 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: mangaflow-sync
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
