@@ -43,6 +43,9 @@ FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
 MAX_SERVER_STAGING_ITEMS = int(os.environ.get("MAX_SERVER_STAGING_ITEMS", "8"))
 SERVER_REQ_MIN_INTERVAL_SEC = float(os.environ.get("SERVER_REQ_MIN_INTERVAL_SEC", "1.4"))
 INGEST_BATCH_SIZE = int(os.environ.get("INGEST_BATCH_SIZE", "45"))
+HOSTINGER_FALLBACK_SOURCES = {"starz", "linkmanga_en"}
+MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "12"))
+MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "12"))
 
 DETAIL_TTL_AR_SEC = 86400
 DETAIL_TTL_EN_SEC = 86400
@@ -1300,16 +1303,16 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
             guard.release_session(session, discard=discard_session)
 
 
-def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
+def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None, str]:
     sid = src["id"]
     rel_id = (ch.get("id") or "").strip().strip("/")
     manga_id = (item.get("id") or "").strip().strip("/")
     if not rel_id or not manga_id:
-        return None
+        return None, "invalid"
 
     guard = get_source_guard(sid)
     if guard.is_tripped():
-        return None
+        return None, "cb_skipped"
 
     base = src["base"].rstrip("/")
     eng = src["engine"]
@@ -1339,7 +1342,7 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
 
     with guard.semaphore:
         if guard.is_tripped():
-            return None
+            return None, "cb_skipped"
         session = guard.acquire_session()
         discard_session = False
         try:
@@ -1352,9 +1355,10 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
                         timeout=CHAPTER_TIMEOUT_SEC,
                     )
                     if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
-                        guard.record_block(f"pages_cf_{r.status_code}")
+                        tag = f"cf_{r.status_code}"
+                        guard.record_block(f"pages_{tag}")
                         discard_session = True
-                        return None
+                        return None, tag
                     if r.status_code != 200 or not r.text:
                         continue
                     pages = extract_chapter_page_urls(r.text, base, eng)
@@ -1371,13 +1375,65 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
                                 "count": len(pages),
                                 "synced_by": "github_actions_prefetch",
                             },
-                        }
+                        }, "ok"
                 except Exception:
                     discard_session = True
                     continue
-            return None
+            return None, "no_pages"
         finally:
             guard.release_session(session, discard=discard_session)
+
+
+def fallback_detail_via_hostinger(poster, source_id: str, manga_id: str, api_key: str) -> tuple[bool, list[dict], bool]:
+    """توجيه سحب صفحة عمل (starz / linkmanga_en) لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
+    try:
+        r = server_request_with_retry(
+            poster,
+            "GET",
+            API_ENDPOINT,
+            api_key,
+            params={"action": "detail", "source": source_id, "id": manga_id, "force_server": "1"},
+            timeout=25,
+            max_attempts=2,
+        )
+        if r is None:
+            return False, [], False
+        if r.status_code == 429:
+            return False, [], True
+        if r.status_code == 200:
+            data = r.json()
+            chs = data.get("chapters") if isinstance(data.get("chapters"), list) else []
+            if data.get("ok") and chs:
+                return True, chs, False
+    except Exception:
+        pass
+    return False, [], False
+
+
+def fallback_pages_via_hostinger(poster, source_id: str, manga_id: str, chapter_id: str, api_key: str) -> tuple[bool, int, bool]:
+    """توجيه سحب صور فصل (starz / linkmanga_en) لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
+    try:
+        r = server_request_with_retry(
+            poster,
+            "GET",
+            API_ENDPOINT,
+            api_key,
+            params={"action": "pages", "source": source_id, "id": manga_id, "chapter_id": chapter_id, "force_server": "1"},
+            timeout=25,
+            max_attempts=2,
+        )
+        if r is None:
+            return False, 0, False
+        if r.status_code == 429:
+            return False, 0, True
+        if r.status_code == 200:
+            data = r.json()
+            pages = data.get("pages") if isinstance(data.get("pages"), list) else []
+            if data.get("ok") and pages:
+                return True, len(pages), False
+    except Exception:
+        pass
+    return False, 0, False
 
 
 def warm_server_side_item(poster, item: dict, api_key: str) -> tuple[str, bool, bool, bool]:
@@ -1971,16 +2027,30 @@ def main():
     detail_jobs = interleave_by_source(detail_jobs, lambda pair: pair[0]["id"])
     print(f"[PLAN] detail_jobs={len(detail_jobs)} | skipped_fresh={len(skipped_fresh_keys)} | initial_page_jobs={len(prefetch_jobs)}")
 
+    hostinger_detail_fallbacks: list[tuple[str, str]] = []
+    seen_h_det: set[tuple[str, str]] = set()
+    hostinger_page_fallbacks: list[tuple[str, str, str]] = []
+    seen_h_pg: set[tuple[str, str, str]] = set()
+
     # 4. سحب تفاصيل الأعمال وقوائم الفصول الكاملة (تُحفظ دائماً في sources_cache.sqlite)
     if detail_jobs:
         src_stats: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         details_ok = 0
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            d_futures = [pool.submit(prefetch_detail_entry, s_obj, m_obj) for s_obj, m_obj in detail_jobs]
+            d_futures = {
+                pool.submit(prefetch_detail_entry, s_obj, m_obj): (s_obj, m_obj)
+                for s_obj, m_obj in detail_jobs
+            }
             for df in as_completed(d_futures):
+                s_orig, m_orig = d_futures[df]
                 d_sid, d_entry, status_tag = df.result()
                 src_stats[d_sid][status_tag] += 1
                 if not d_entry:
+                    if d_sid in HOSTINGER_FALLBACK_SOURCES and (status_tag.startswith("cf_") or status_tag == "cb_skipped"):
+                        fb_mid = (m_orig.get("id") or "").strip().strip("/")
+                        if fb_mid and (d_sid, fb_mid) not in seen_h_det:
+                            seen_h_det.add((d_sid, fb_mid))
+                            hostinger_detail_fallbacks.append((d_sid, fb_mid))
                     continue
                 bg_entries.append(d_entry)
                 details_ok += 1
@@ -1999,18 +2069,70 @@ def main():
             summary = ", ".join(f"{k}={v}" for k, v in sorted(src_stats[s_key].items()))
             print(f"[DETAILS_BY_SRC] {s_key}: {summary}")
 
+    # 4.5. مسار احتياطي لسيرفر Hostinger عند حظر تفاصيل starz / linkmanga_en بـ cf_403 على GitHub
+    if hostinger_detail_fallbacks:
+        capped_det_fb = hostinger_detail_fallbacks[:MAX_HOSTINGER_DETAIL_FALLBACKS]
+        print(
+            f"[HOSTINGER_DETAIL_FALLBACK] Routing {len(capped_det_fb)}/{len(hostinger_detail_fallbacks)} "
+            f"CF-blocked primary detail(s) to Hostinger (force_server=1)"
+        )
+        fb_det_ok = 0
+        for fb_sid, fb_mid in capped_det_fb:
+            ok_d, chs_d, hit_429 = fallback_detail_via_hostinger(poster, fb_sid, fb_mid, API_KEY)
+            if ok_d:
+                fb_det_ok += 1
+                if chs_d and (fb_sid, fb_mid) in ar_priority_chapters_set:
+                    top_cid = str(chs_d[0].get("id") or "").strip().strip("/")
+                    if top_cid and (fb_sid, fb_mid, top_cid) not in seen_h_pg:
+                        seen_h_pg.add((fb_sid, fb_mid, top_cid))
+                        hostinger_page_fallbacks.append((fb_sid, fb_mid, top_cid))
+            print(f"[HOSTINGER_DETAIL_FALLBACK] {fb_sid}/{fb_mid}: ok={ok_d} chapters={len(chs_d)}")
+            if hit_429:
+                print("[HOSTINGER_DETAIL_FALLBACK] Stopping early on HTTP 429 to protect BG_INGEST")
+                break
+        print(f"[HOSTINGER_DETAIL_FALLBACK] Recovered {fb_det_ok}/{len(capped_det_fb)} details via Hostinger")
+
     # 5. سحب روابط صور الفصول (تُحفظ دائماً في chapter_pages_cache.sqlite عبر ingest)
     if prefetch_jobs:
         prefetch_jobs = interleave_by_source(prefetch_jobs, lambda tri: tri[0]["id"])
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            p_futures = [pool.submit(prefetch_chapter_entry, s_obj, m_obj, c_obj) for s_obj, m_obj, c_obj in prefetch_jobs]
+            p_futures = {
+                pool.submit(prefetch_chapter_entry, s_obj, m_obj, c_obj): (s_obj, m_obj, c_obj)
+                for s_obj, m_obj, c_obj in prefetch_jobs
+            }
             prefetched = 0
             for pf in as_completed(p_futures):
-                p_entry = pf.result()
+                s_orig, m_orig, c_orig = p_futures[pf]
+                p_entry, p_tag = pf.result()
                 if p_entry:
                     bg_entries.append(p_entry)
                     prefetched += 1
+                elif s_orig["id"] in HOSTINGER_FALLBACK_SOURCES and (p_tag.startswith("cf_") or p_tag == "cb_skipped"):
+                    fb_sid = s_orig["id"]
+                    fb_mid = str(m_orig.get("id") or "").strip().strip("/")
+                    fb_cid = str(c_orig.get("id") or "").strip().strip("/")
+                    if fb_mid and fb_cid and (fb_sid, fb_mid, fb_cid) not in seen_h_pg:
+                        seen_h_pg.add((fb_sid, fb_mid, fb_cid))
+                        hostinger_page_fallbacks.append((fb_sid, fb_mid, fb_cid))
             print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} chapter page lists")
+
+    # 5.5. مسار احتياطي لسيرفر Hostinger عند حظر صور فصول starz / linkmanga_en بـ cf_403 على GitHub
+    if hostinger_page_fallbacks:
+        capped_pg_fb = hostinger_page_fallbacks[:MAX_HOSTINGER_PAGE_FALLBACKS]
+        print(
+            f"[HOSTINGER_PAGE_FALLBACK] Routing {len(capped_pg_fb)}/{len(hostinger_page_fallbacks)} "
+            f"CF-blocked primary chapter(s) to Hostinger (force_server=1)"
+        )
+        fb_pg_ok = 0
+        for fb_sid, fb_mid, fb_cid in capped_pg_fb:
+            ok_p, cnt_p, hit_429 = fallback_pages_via_hostinger(poster, fb_sid, fb_mid, fb_cid, API_KEY)
+            if ok_p:
+                fb_pg_ok += 1
+            print(f"[HOSTINGER_PAGE_FALLBACK] {fb_sid}/{fb_cid}: ok={ok_p} pages={cnt_p}")
+            if hit_429:
+                print("[HOSTINGER_PAGE_FALLBACK] Stopping early on HTTP 429 to protect BG_INGEST")
+                break
+        print(f"[HOSTINGER_PAGE_FALLBACK] Recovered {fb_pg_ok}/{len(capped_pg_fb)} chapter page lists via Hostinger")
 
     # 6. رفع الكاش الدائم (يطلق تلقائياً الأعمال الجاهزة من بوابة الجاهزية بوقتها الطبيعي)
     if bg_entries:
