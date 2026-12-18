@@ -40,6 +40,9 @@ WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "60"))
 STAGING_QUEUE_LIMIT = int(os.environ.get("STAGING_QUEUE_LIMIT", "50"))
 AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "6"))
 FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
+MAX_SERVER_STAGING_ITEMS = int(os.environ.get("MAX_SERVER_STAGING_ITEMS", "8"))
+SERVER_REQ_MIN_INTERVAL_SEC = float(os.environ.get("SERVER_REQ_MIN_INTERVAL_SEC", "1.4"))
+INGEST_BATCH_SIZE = int(os.environ.get("INGEST_BATCH_SIZE", "45"))
 
 DETAIL_TTL_AR_SEC = 86400
 DETAIL_TTL_EN_SEC = 86400
@@ -243,10 +246,66 @@ def api_auth_headers(api_key: str, json_body: bool = False) -> dict[str, str]:
     return headers
 
 
+_SERVER_RATE_LOCK = threading.Lock()
+_SERVER_NEXT_ALLOWED = 0.0
+
+
+def pace_server_request(min_gap: float | None = None) -> None:
+    """تهدئة جميع الطلبات المرسلة إلى manga-flow.com لمنع HTTP 429 من Hostinger/Cloudflare"""
+    global _SERVER_NEXT_ALLOWED
+    gap = SERVER_REQ_MIN_INTERVAL_SEC if min_gap is None else max(0.0, min_gap)
+    with _SERVER_RATE_LOCK:
+        now = time.monotonic()
+        wait = _SERVER_NEXT_ALLOWED - now
+        _SERVER_NEXT_ALLOWED = max(now, _SERVER_NEXT_ALLOWED) + gap
+    if wait > 0:
+        time.sleep(wait)
+
+
+def server_request_with_retry(
+    sess,
+    method: str,
+    url: str,
+    api_key: str,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    timeout: int = 30,
+    max_attempts: int = 4,
+):
+    """إرسال طلب إلى سيرفر manga-flow.com مع تهدئة وإعادة محاولة ذكية عند 429 أو 5xx"""
+    headers = api_auth_headers(api_key, json_body=(json_body is not None))
+    last_resp = None
+    for attempt in range(1, max_attempts + 1):
+        pace_server_request()
+        try:
+            if method.upper() == "POST":
+                resp = sess.post(url, params=params, headers=headers, json=json_body, timeout=timeout)
+            else:
+                resp = sess.get(url, params=params, headers=headers, timeout=timeout)
+            last_resp = resp
+            if resp.status_code == 429:
+                retry_hdr = str(resp.headers.get("Retry-After") or "").strip()
+                wait_sec = float(retry_hdr) if retry_hdr.isdigit() else (6.0 * attempt)
+                wait_sec = min(35.0, max(4.0, wait_sec))
+                print(f"[RATE_LIMIT] HTTP 429 on {url} — sleeping {wait_sec:.0f}s (attempt {attempt}/{max_attempts})")
+                time.sleep(wait_sec)
+                continue
+            if resp.status_code >= 500 and attempt < max_attempts:
+                time.sleep(3.0 * attempt)
+                continue
+            return resp
+        except Exception as e:
+            if attempt < max_attempts:
+                time.sleep(3.0 * attempt)
+                continue
+            raise e
+    return last_resp
+
+
 def sync_live_source_urls(poster, api_key: str) -> None:
     """قراءة أي روابط دومينات معدّلة ديناميكياً من السيرفر (source_url_overrides.json)"""
     try:
-        r = poster.get(f"{API_ENDPOINT}?action=list", headers=api_auth_headers(api_key), timeout=12)
+        r = server_request_with_retry(poster, "GET", API_ENDPOINT, api_key, params={"action": "list"}, timeout=15)
         if r.status_code != 200:
             return
         payload = r.json()
@@ -1183,12 +1242,22 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
             elif eng == "themesia":
                 chapters = parse_chapter_rows_from_soup(
                     soup,
-                    "#chapterlist li, .eplister li, ul.clstyle li, .bxcl li",
+                    "#chapterlist li, .eplister li, ul.clstyle li, .bxcl li, .eplister a[href], .chapter-card a[href]",
                     sid,
                     lang,
                     now_ms,
                     manga_id,
                 )
+                if not chapters:
+                    # مسار احتياطي لمواقع Team-X / Fareeqx التي تضع الفصول في روابط /series/{slug}/{ch}
+                    chapters = parse_chapter_rows_from_soup(
+                        soup,
+                        f"a[href*='/series/{manga_id}/'], a[href*='/manga/{manga_id}/']",
+                        sid,
+                        lang,
+                        now_ms,
+                        manga_id,
+                    )
             else:
                 chapters = parse_chapter_rows_from_soup(
                     soup,
@@ -1311,10 +1380,11 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
             guard.release_session(session, discard=discard_session)
 
 
-def warm_server_side_item(item: dict, api_key: str) -> tuple[str, bool, bool]:
+def warm_server_side_item(poster, item: dict, api_key: str) -> tuple[str, bool, bool, bool]:
     """
-    تسخين أعمال المصادر غير الموجودة في CF_SOURCES (مثل drakescans_en / toongrab_en / azorafly / sanascans_en)
-    مباشرة عبر سيرفر Hostinger (force_server=1) ليحفظها دائماً ويطلقها من بوابة الجاهزية فوراً.
+    تسخين أعمال المصادر غير الموجودة في CF_SOURCES أو المحظورة على IP الخاص بـ GitHub
+    بهدوء عبر سيرفر Hostinger (force_server=1) مع تهدئة تلقائية لمنع HTTP 429.
+    يرجع (label, detail_ok, pages_ok, hit_429)
     """
     sid = str(item.get("source_id") or "").strip().lower()
     mid = str(item.get("manga_id") or "").strip()
@@ -1323,40 +1393,46 @@ def warm_server_side_item(item: dict, api_key: str) -> tuple[str, bool, bool]:
 
     detail_ok = not bool(item.get("needs_detail"))
     pages_ok = (not bool(item.get("needs_pages"))) or (cid == "")
+    hit_429 = False
 
-    sess = requests.Session(impersonate="chrome")
-    headers = api_auth_headers(api_key)
     try:
         if not detail_ok and sid and mid:
-            r = sess.get(
+            r = server_request_with_retry(
+                poster,
+                "GET",
                 API_ENDPOINT,
+                api_key,
                 params={"action": "detail", "source": sid, "id": mid, "force_server": "1"},
-                headers=headers,
                 timeout=22,
+                max_attempts=2,
             )
-            if r.status_code == 200:
-                d = r.json()
-                detail_ok = bool(d.get("ok") and d.get("chapters"))
+            if r is not None:
+                if r.status_code == 429:
+                    hit_429 = True
+                elif r.status_code == 200:
+                    d = r.json()
+                    detail_ok = bool(d.get("ok") and d.get("chapters"))
 
-        if not pages_ok and c_src and cid:
-            r2 = sess.get(
+        if not hit_429 and not pages_ok and c_src and cid:
+            r2 = server_request_with_retry(
+                poster,
+                "GET",
                 API_ENDPOINT,
+                api_key,
                 params={"action": "pages", "source": c_src, "id": mid, "chapter_id": cid, "force_server": "1"},
-                headers=headers,
                 timeout=22,
+                max_attempts=2,
             )
-            if r2.status_code == 200:
-                p = r2.json()
-                pages_ok = bool(p.get("ok") and p.get("pages"))
+            if r2 is not None:
+                if r2.status_code == 429:
+                    hit_429 = True
+                elif r2.status_code == 200:
+                    p = r2.json()
+                    pages_ok = bool(p.get("ok") and p.get("pages"))
     except Exception:
         pass
-    finally:
-        try:
-            sess.close()
-        except Exception:
-            pass
 
-    return f"{sid}/{mid}", detail_ok, pages_ok
+    return f"{sid}/{mid}", detail_ok, pages_ok, hit_429
 
 
 def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
@@ -1472,8 +1548,10 @@ def fetch_staging_queue(poster, api_key: str, limit: int) -> list[dict]:
     if limit <= 0:
         return []
     try:
-        url = f"{CACHE_SYNC_ENDPOINT}?action=staging_queue&limit={limit}"
-        r = poster.get(url, headers=api_auth_headers(api_key), timeout=15)
+        r = server_request_with_retry(
+            poster, "GET", CACHE_SYNC_ENDPOINT, api_key,
+            params={"action": "staging_queue", "limit": str(limit)}, timeout=18,
+        )
         if r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("items"), list):
@@ -1485,8 +1563,10 @@ def fetch_staging_queue(poster, api_key: str, limit: int) -> list[dict]:
 
 def fetch_fresh_details_map(poster, api_key: str, min_remaining_sec: int) -> dict[str, dict]:
     try:
-        url = f"{API_ENDPOINT}?action=fresh_details&min_remaining={max(0, min_remaining_sec)}"
-        r = poster.get(url, headers=api_auth_headers(api_key), timeout=12)
+        r = server_request_with_retry(
+            poster, "GET", API_ENDPOINT, api_key,
+            params={"action": "fresh_details", "min_remaining": str(max(0, min_remaining_sec))}, timeout=15,
+        )
         if r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("fresh"), dict):
@@ -1595,49 +1675,48 @@ def post_ingest_batches(
     ingest_url: str,
     api_key: str,
     entries: list[dict],
-    batch_size: int = 25,
+    batch_size: int = INGEST_BATCH_SIZE,
     tag: str = "INGEST",
 ) -> None:
     total_batches = (len(entries) + batch_size - 1) // batch_size
-    headers = api_auth_headers(api_key, json_body=True)
 
     for idx in range(0, len(entries), batch_size):
         batch = entries[idx : idx + batch_size]
         batch_num = (idx // batch_size) + 1
-        for attempt in (1, 2):
-            try:
-                resp = poster.post(
-                    ingest_url,
-                    headers=headers,
-                    json={"entries": batch},
-                    timeout=30,
-                )
-                if resp.status_code >= 500 and attempt == 1:
-                    time.sleep(2.0)
-                    continue
-                print(f"[{tag} {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text}")
-                break
-            except Exception as e:
-                if attempt == 1:
-                    time.sleep(2.0)
-                    continue
-                print(f"[{tag} {batch_num}/{total_batches}] ERR: {type(e).__name__}")
+        try:
+            resp = server_request_with_retry(
+                poster,
+                "POST",
+                ingest_url,
+                api_key,
+                json_body={"entries": batch},
+                timeout=35,
+                max_attempts=4,
+            )
+            if resp is not None:
+                print(f"[{tag} {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text[:300]}")
+        except Exception as e:
+            print(f"[{tag} {batch_num}/{total_batches}] ERR: {type(e).__name__}")
+        if batch_num < total_batches:
+            time.sleep(2.0)
 
 
 def warm_home_feeds(poster, api_key: str, force_refresh: bool = True) -> None:
-    headers = api_auth_headers(api_key)
     for lang in ("ar", "en"):
         try:
-            url = f"{API_ENDPOINT}?action=home_feed&lang={lang}" + ("&refresh=1" if force_refresh else "")
-            r = poster.get(url, headers=headers, timeout=25)
+            params = {"action": "home_feed", "lang": lang}
+            if force_refresh:
+                params["refresh"] = "1"
+            r = server_request_with_retry(poster, "GET", API_ENDPOINT, api_key, params=params, timeout=30, max_attempts=4)
             extra = ""
-            if r.status_code == 200:
+            if r is not None and r.status_code == 200:
                 try:
                     j = r.json()
                     extra = f" ready={j.get('count')} staged={j.get('staged_pending_count')}"
                 except Exception:
                     pass
-            print(f"[WARM_HOME] lang={lang} HTTP {r.status_code}{extra}")
+            code = r.status_code if r is not None else 0
+            print(f"[WARM_HOME] lang={lang} HTTP {code}{extra}")
         except Exception as e:
             print(f"[WARM_HOME] lang={lang} ERR: {type(e).__name__}")
 
@@ -1703,8 +1782,25 @@ def main():
             },
         })
 
+    # لو حظر Cloudflare المصادر الأساسية (starz / linkmanga_en) على IP الخاص بـ GitHub،
+    # نجعل سيرفر Hostinger يسحب أحدث تحديثاتها مباشرةً حتى لا ينقطع المصدر الأساسي
+    for pri_sid in ("starz", "linkmanga_en"):
+        if not results_by_source.get(pri_sid):
+            try:
+                r_pri = server_request_with_retry(
+                    poster, "GET", API_ENDPOINT, API_KEY,
+                    params={"action": "feed", "source": pri_sid, "type": "latest", "page": "1", "refresh": "1"},
+                    timeout=20, max_attempts=2,
+                )
+                if r_pri is not None and r_pri.status_code == 200:
+                    j_pri = r_pri.json()
+                    cnt_pri = len(j_pri.get("items") or [])
+                    print(f"[SERVER_FEED_FALLBACK] {pri_sid}: ok={j_pri.get('ok')} items={cnt_pri}")
+            except Exception as e:
+                print(f"[SERVER_FEED_FALLBACK] {pri_sid} ERR: {type(e).__name__}")
+
     if early_entries:
-        post_ingest_batches(poster, ingest_url, API_KEY, early_entries, batch_size=25, tag="EARLY_INGEST")
+        post_ingest_batches(poster, ingest_url, API_KEY, early_entries, batch_size=INGEST_BATCH_SIZE, tag="EARLY_INGEST")
         warm_home_feeds(poster, API_KEY, force_refresh=True)
 
     # 2. تجهيز طوابير التسخين: الأولوية القصوى لعناصر بوابة الجاهزية (staging_queue)
@@ -1771,7 +1867,7 @@ def main():
         need_srv_p = False
 
         if needs_d:
-            if w_sid in src_map:
+            if w_sid in src_map and (results_by_source.get(w_sid) or w_sid not in ("starz", "linkmanga_en")):
                 if add_detail_job(src_map[w_sid], {"id": w_id, "title": st.get("title") or w_id}, force_bypass_fresh=True):
                     staged_cf_details += 1
                     if src_map[w_sid].get("lang") == "ar":
@@ -1780,7 +1876,7 @@ def main():
                 need_srv_d = True
 
         if needs_p:
-            if c_sid in src_map:
+            if c_sid in src_map and (results_by_source.get(c_sid) or c_sid not in ("starz", "linkmanga_en")):
                 add_page_job(src_map[c_sid], {"id": w_id}, {"id": c_id})
                 staged_cf_pages += 1
             else:
@@ -1788,6 +1884,7 @@ def main():
 
         if need_srv_d or need_srv_p:
             server_side_staging_items.append({
+                "origin": str(st.get("origin") or "warm_queue"),
                 "source_id": w_sid,
                 "manga_id": w_id,
                 "chapter_source": c_sid,
@@ -1796,23 +1893,29 @@ def main():
                 "needs_pages": need_srv_p,
             })
 
+    # الأولوية القصوى لعناصر timeline_staging قبل warm_queue، مع سقف آمن لكل دورة لمنع 429
+    server_side_staging_items.sort(key=lambda x: 0 if x["origin"] == "timeline_staging" else 1)
+    capped_srv_items = server_side_staging_items[:MAX_SERVER_STAGING_ITEMS]
+
     if staging_items:
         print(
             f"[STAGING_QUEUE] Loaded {len(staging_items)} items -> "
-            f"cf_details={staged_cf_details} | cf_pages={staged_cf_pages} | server_api_items={len(server_side_staging_items)}"
+            f"cf_details={staged_cf_details} | cf_pages={staged_cf_pages} | "
+            f"server_api_items={len(capped_srv_items)}/{len(server_side_staging_items)}"
         )
 
-    # 2.2. تسخين المصادر غير المحمية بـ CF من طابور البوابة (مثل drakescans_en / toongrab_en / azorafly)
-    if server_side_staging_items:
+    # 2.2. تسخين المصادر غير المحمية بـ CF بالتتابع الهادئ (1 طلب كل 1.4 ثانية) لتفادي 429 نهائياً
+    if capped_srv_items:
         srv_ok = 0
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            s_futs = [pool.submit(warm_server_side_item, it, API_KEY) for it in server_side_staging_items]
-            for sf in as_completed(s_futs):
-                label, d_ok, p_ok = sf.result()
-                if d_ok and p_ok:
-                    srv_ok += 1
-                print(f"[STAGING_SERVER] {label}: detail={d_ok} pages={p_ok}")
-        print(f"[STAGING_SERVER] Completed {srv_ok}/{len(server_side_staging_items)} API-engine items")
+        for it in capped_srv_items:
+            label, d_ok, p_ok, hit_429 = warm_server_side_item(poster, it, API_KEY)
+            if d_ok and p_ok:
+                srv_ok += 1
+            print(f"[STAGING_SERVER] ({it['origin']}) {label}: detail={d_ok} pages={p_ok}")
+            if hit_429:
+                print("[STAGING_SERVER] Stopping server-side loop early to protect rate limit for BG_INGEST")
+                break
+        print(f"[STAGING_SERVER] Completed {srv_ok}/{len(capped_srv_items)} API-engine items")
 
     # 2.3. إضافة أحدث أعمال الصفحة الرئيسية لكل مصدر (مع تخطي المكيش الساري)
     for sid, items in results_by_source.items():
@@ -1911,7 +2014,7 @@ def main():
 
     # 6. رفع الكاش الدائم (يطلق تلقائياً الأعمال الجاهزة من بوابة الجاهزية بوقتها الطبيعي)
     if bg_entries:
-        post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=25, tag="BG_INGEST")
+        post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=INGEST_BATCH_SIZE, tag="BG_INGEST")
 
     # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة
     warm_home_feeds(poster, API_KEY, force_refresh=False)
