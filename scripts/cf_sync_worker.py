@@ -12,7 +12,11 @@ from urllib.parse import unquote, urljoin
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
-API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/api/v1/sources.php")
+API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/api/v1/sources.php").strip()
+CACHE_SYNC_ENDPOINT = os.environ.get(
+    "MANGAFLOW_CACHE_SYNC_URL",
+    API_ENDPOINT.rsplit("/", 1)[0] + "/cache_sync.php",
+).strip()
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "").strip()
 PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip()
 
@@ -27,22 +31,24 @@ PER_HOST_MIN_INTERVAL_SEC = float(os.environ.get("PER_HOST_MIN_INTERVAL_SEC", "0
 SOURCE_CB_THRESHOLD = int(os.environ.get("SOURCE_CB_THRESHOLD", "4"))
 MAX_DETAIL_JOBS_PER_SOURCE = int(os.environ.get("MAX_DETAIL_JOBS_PER_SOURCE", "20"))
 
-# إعدادات الكاش والتوسّع: أولوية كاملة للأعمال العربية + تخطي الكاش الساري عبر fresh_details
+# إعدادات الكاش والتوسّع + بوابة الجاهزية (Staging Gate)
 PREFETCH_DETAILS_AR = int(os.environ.get("PREFETCH_DETAILS_AR", "20"))
-PREFETCH_DETAILS_EN = int(os.environ.get("PREFETCH_DETAILS_EN", "6"))
+PREFETCH_DETAILS_EN = int(os.environ.get("PREFETCH_DETAILS_EN", "8"))
 PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "12"))
-PREFETCH_CHAPTERS_EN = int(os.environ.get("PREFETCH_CHAPTERS_EN", "3"))
+PREFETCH_CHAPTERS_EN = int(os.environ.get("PREFETCH_CHAPTERS_EN", "5"))
 WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "60"))
+STAGING_QUEUE_LIMIT = int(os.environ.get("STAGING_QUEUE_LIMIT", "50"))
 AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "6"))
 FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
 
-DETAIL_TTL_AR_SEC = 86400  # 24 ساعة للأعمال العربية
-DETAIL_TTL_EN_SEC = 7200   # ساعتان للأعمال الإنجليزية
-PAGES_TTL_SEC = 86400      # 24 ساعة لروابط صفحات الفصول
+DETAIL_TTL_AR_SEC = 86400
+DETAIL_TTL_EN_SEC = 86400
+PAGES_TTL_SEC = 86400
 
 MIN_VALID_TS_MS = 1_577_836_800_000  # 2020-01-01T00:00:00Z
 MAX_FUTURE_SKEW_MS = 36 * 3_600_000
 
+# المصادر المفعّلة فقط (تم استبعاد yakshacomics_en المعطّل في config.php)
 CF_SOURCES = [
     {"id": "starz", "base": "https://starzmanga.org", "engine": "madara", "lang": "ar"},
     {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara", "lang": "ar"},
@@ -50,10 +56,9 @@ CF_SOURCES = [
     {"id": "3asq", "base": "https://3asq.online", "engine": "madara", "lang": "ar"},
     {"id": "linkmanga", "base": "https://link-manga.net", "engine": "madara", "lang": "ar"},
     {"id": "mangatik", "base": "https://mangatik.com", "engine": "mangatik", "lang": "ar"},
+    {"id": "linkmanga_en", "base": "https://linkmanga.com", "engine": "madara", "lang": "en"},
     {"id": "aquamanga_en", "base": "https://aquamanga.io", "engine": "madara", "lang": "en"},
     {"id": "mangaeclipse_en", "base": "https://mangaeclipse.com", "engine": "madara", "lang": "en"},
-    {"id": "yakshacomics_en", "base": "https://yakshacomics.com", "engine": "madara", "lang": "en"},
-    {"id": "linkmanga_en", "base": "https://linkmanga.com", "engine": "madara", "lang": "en"},
     {"id": "arenascan_en", "base": "https://arenascan.com", "engine": "themesia", "lang": "en"},
     {"id": "kingofshojo_en", "base": "https://kingofshojo.com", "engine": "themesia", "lang": "en"},
 ]
@@ -238,6 +243,33 @@ def api_auth_headers(api_key: str, json_body: bool = False) -> dict[str, str]:
     return headers
 
 
+def sync_live_source_urls(poster, api_key: str) -> None:
+    """قراءة أي روابط دومينات معدّلة ديناميكياً من السيرفر (source_url_overrides.json)"""
+    try:
+        r = poster.get(f"{API_ENDPOINT}?action=list", headers=api_auth_headers(api_key), timeout=12)
+        if r.status_code != 200:
+            return
+        payload = r.json()
+        if not payload.get("ok") or not isinstance(payload.get("sources"), list):
+            return
+        live_map = {
+            str(s.get("id") or "").strip().lower(): str(s.get("base_url") or "").strip().rstrip("/")
+            for s in payload["sources"]
+            if isinstance(s, dict) and s.get("id") and s.get("base_url")
+        }
+        updated = 0
+        for src in CF_SOURCES:
+            new_base = live_map.get(src["id"])
+            if new_base and new_base != src["base"].rstrip("/"):
+                print(f"[URL_OVERRIDE] {src['id']}: {src['base']} -> {new_base}")
+                src["base"] = new_base
+                updated += 1
+        if updated:
+            print(f"[URL_OVERRIDE] Applied {updated} dynamic URL override(s) from server")
+    except Exception as e:
+        print(f"[URL_OVERRIDE] Skip: {type(e).__name__}")
+
+
 def extract_page_title(html: str) -> str:
     m = re.search(r"<title[^>]*>(.*?)</title>", (html or "")[:12000], re.I | re.S)
     return re.sub(r"\s+", " ", m.group(1)).strip()[:90] if m else ""
@@ -356,7 +388,6 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
         return 0
     lower = raw.lower()
 
-    # 1. تواريخ ISO الصريحة
     m_iso = re.search(r"(\d{4})-(\d{2})-(\d{2})(?:[Tt\s](\d{2}):(\d{2})(?::(\d{2}))?)?", raw)
     if m_iso:
         try:
@@ -374,7 +405,6 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
         except Exception:
             pass
 
-    # 2. تواريخ تقويمية (عربية وإنجليزية)
     norm_date = raw
     for ar_m, en_m in AR_MONTHS.items():
         if ar_m in norm_date:
@@ -403,7 +433,6 @@ def parse_relative_ts_ms(label: str | None, now_ms: int) -> int:
             except Exception:
                 pass
 
-    # 3. تواريخ نسبية
     rel_clean = re.sub(r"\b\d{1,3}(?:,\d{3})+\b", " ", lower)
     rel_clean = re.sub(r"\s+", " ", rel_clean).strip()
 
@@ -850,9 +879,9 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
 def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str]:
     js_urls: list[str] = []
     seen_js: set[str] = set()
-    for block in re.findall(r'(?:"images"\s*:\s*|chapter_preloaded_images\s*=\s*)\[([^\]]{10,400000})\]', html, re.I):
-        for raw in re.findall(r'["\'](https?:\\?\/\\?\/[^"\'\\]+)["\']', block, re.I):
-            cleaned = raw.replace("\\/", "/").replace("\\u002F", "/").replace(" ", "%20")
+    for block in re.findall(r'(?:"images"\s*:\s*|chapter_preloaded_images\s*=\s*)[\[\{]([^\]\}]{10,400000})[\]\}]', html, re.I):
+        for raw in re.findall(r'["\'](https?:(?:\\\/|/){2}[^"\']+)["\']', block, re.I):
+            cleaned = raw.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace(" ", "%20")
             full = urljoin(base_url + "/", cleaned)
             if is_valid_img_url(full) and full not in seen_js:
                 seen_js.add(full)
@@ -999,7 +1028,6 @@ def fetch_all_madara_chapters(
 ) -> list[dict]:
     madara_selectors = "li.wp-manga-chapter, .version-chap li, .listing-chapters_wrap li"
 
-    # 1. افحص الفصول المدمجة في HTML أولاً لتوفير طلب POST إضافي وتفادي إثارة Cloudflare
     inline_chs = parse_chapter_rows_from_soup(
         soup,
         ".version-chap li.wp-manga-chapter, .listing-chapters_wrap li.wp-manga-chapter",
@@ -1018,7 +1046,6 @@ def fetch_all_madara_chapters(
         "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
     }
 
-    # 2. إذا كانت الفصول تُحمَّل بـ AJAX فقط، أرسل طلب /ajax/chapters/ مع التهدئة
     try:
         guard.pace()
         r_ajax = session.post(
@@ -1072,7 +1099,6 @@ def fetch_all_madara_chapters(
 
 
 def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]:
-    """يعيد (source_id, entry_or_None, status_tag)"""
     sid = src["id"]
     manga_id = (item.get("id") or "").strip().strip("/")
     if not manga_id:
@@ -1285,6 +1311,54 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> dict | None:
             guard.release_session(session, discard=discard_session)
 
 
+def warm_server_side_item(item: dict, api_key: str) -> tuple[str, bool, bool]:
+    """
+    تسخين أعمال المصادر غير الموجودة في CF_SOURCES (مثل drakescans_en / toongrab_en / azorafly / sanascans_en)
+    مباشرة عبر سيرفر Hostinger (force_server=1) ليحفظها دائماً ويطلقها من بوابة الجاهزية فوراً.
+    """
+    sid = str(item.get("source_id") or "").strip().lower()
+    mid = str(item.get("manga_id") or "").strip()
+    c_src = str(item.get("chapter_source") or sid).strip().lower()
+    cid = str(item.get("chapter_id") or "").strip().strip("/")
+
+    detail_ok = not bool(item.get("needs_detail"))
+    pages_ok = (not bool(item.get("needs_pages"))) or (cid == "")
+
+    sess = requests.Session(impersonate="chrome")
+    headers = api_auth_headers(api_key)
+    try:
+        if not detail_ok and sid and mid:
+            r = sess.get(
+                API_ENDPOINT,
+                params={"action": "detail", "source": sid, "id": mid, "force_server": "1"},
+                headers=headers,
+                timeout=22,
+            )
+            if r.status_code == 200:
+                d = r.json()
+                detail_ok = bool(d.get("ok") and d.get("chapters"))
+
+        if not pages_ok and c_src and cid:
+            r2 = sess.get(
+                API_ENDPOINT,
+                params={"action": "pages", "source": c_src, "id": mid, "chapter_id": cid, "force_server": "1"},
+                headers=headers,
+                timeout=22,
+            )
+            if r2.status_code == 200:
+                p = r2.json()
+                pages_ok = bool(p.get("ok") and p.get("pages"))
+    except Exception:
+        pass
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+    return f"{sid}/{mid}", detail_ok, pages_ok
+
+
 def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
     t0 = time.time()
     sid = src["id"]
@@ -1393,18 +1467,19 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
             guard.release_session(session, discard=discard_session)
 
 
-def fetch_ar_warm_queue(poster, api_key: str, limit: int) -> list[dict]:
+def fetch_staging_queue(poster, api_key: str, limit: int) -> list[dict]:
+    """جلب طابور بوابة الجاهزية الكامل (AR + EN: الأعمال المعلّقة is_ready=0 + warm_queue)"""
     if limit <= 0:
         return []
     try:
-        url = f"{API_ENDPOINT}?action=warm_queue&limit={limit}"
-        r = poster.get(url, headers=api_auth_headers(api_key), timeout=12)
+        url = f"{CACHE_SYNC_ENDPOINT}?action=staging_queue&limit={limit}"
+        r = poster.get(url, headers=api_auth_headers(api_key), timeout=15)
         if r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("items"), list):
                 return payload["items"]
     except Exception as e:
-        print(f"[WARM_QUEUE] Skip: {type(e).__name__}")
+        print(f"[STAGING_QUEUE] Skip: {type(e).__name__}")
     return []
 
 
@@ -1549,13 +1624,20 @@ def post_ingest_batches(
                 print(f"[{tag} {batch_num}/{total_batches}] ERR: {type(e).__name__}")
 
 
-def warm_home_feeds(poster, api_key: str) -> None:
+def warm_home_feeds(poster, api_key: str, force_refresh: bool = True) -> None:
     headers = api_auth_headers(api_key)
     for lang in ("ar", "en"):
         try:
-            url = f"{API_ENDPOINT}?action=home_feed&lang={lang}&refresh=1"
-            r = poster.get(url, headers=headers, timeout=20)
-            print(f"[WARM_HOME] lang={lang} HTTP {r.status_code}")
+            url = f"{API_ENDPOINT}?action=home_feed&lang={lang}" + ("&refresh=1" if force_refresh else "")
+            r = poster.get(url, headers=headers, timeout=25)
+            extra = ""
+            if r.status_code == 200:
+                try:
+                    j = r.json()
+                    extra = f" ready={j.get('count')} staged={j.get('staged_pending_count')}"
+                except Exception:
+                    pass
+            print(f"[WARM_HOME] lang={lang} HTTP {r.status_code}{extra}")
         except Exception as e:
             print(f"[WARM_HOME] lang={lang} ERR: {type(e).__name__}")
 
@@ -1566,10 +1648,12 @@ def main():
 
     poster = requests.Session(impersonate="chrome")
     ingest_url = f"{API_ENDPOINT}?action=ingest"
+
+    # 0. مزامنة الروابط المعدّلة ديناميكياً من السيرفر + خريطة التفاصيل السارية
+    sync_live_source_urls(poster, API_KEY)
     src_map = {s["id"]: s for s in CF_SOURCES}
     ar_sources = [s for s in CF_SOURCES if s.get("lang") == "ar"]
 
-    # 0. جلب خريطة التفاصيل السارية من السيرفر لتخطي الأعمال التي لم تتغيّر
     fresh_details_map = fetch_fresh_details_map(poster, API_KEY, FRESH_MIN_REMAINING_SEC)
     print(f"[FRESH_DETAILS] Loaded {len(fresh_details_map)} fresh cached manga details from server")
 
@@ -1586,7 +1670,7 @@ def main():
             dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
             print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
-    # 1.5. الرفع المبكر للرئيسية (Early Ingest) لتسميع أحدث الفصول فوراً قبل سحب التفاصيل والصفحات
+    # 1.5. الرفع المبكر للرئيسية (يسجّل أي فصول جديدة في بوابة الانتظار is_ready=0 بوقتها الطبيعي)
     early_entries: list[dict] = []
     for sid, items in results_by_source.items():
         if not items or sid not in src_map:
@@ -1621,9 +1705,9 @@ def main():
 
     if early_entries:
         post_ingest_batches(poster, ingest_url, API_KEY, early_entries, batch_size=25, tag="EARLY_INGEST")
-        warm_home_feeds(poster, API_KEY)
+        warm_home_feeds(poster, API_KEY, force_refresh=True)
 
-    # 2. تجهيز وظائف تسخين التفاصيل والصفحات مع سقف آمن لكل مصدر في الدورة
+    # 2. تجهيز طوابير التسخين: الأولوية القصوى لعناصر بوابة الجاهزية (staging_queue)
     bg_entries: list[dict] = []
     detail_jobs: list[tuple[dict, dict]] = []
     detail_count_by_src: dict[str, int] = defaultdict(int)
@@ -1632,8 +1716,9 @@ def main():
     prefetch_jobs: list[tuple[dict, dict, dict]] = []
     seen_page_keys: set[tuple[str, str, str]] = set()
     ar_priority_chapters_set: set[tuple[str, str]] = set()
+    server_side_staging_items: list[dict] = []
 
-    def add_detail_job(s_obj: dict, m_obj: dict) -> bool:
+    def add_detail_job(s_obj: dict, m_obj: dict, force_bypass_fresh: bool = False) -> bool:
         sid = s_obj["id"]
         m_id = (m_obj.get("id") or "").strip().strip("/")
         if not m_id:
@@ -1644,11 +1729,11 @@ def main():
         seen_detail_keys.add(key)
 
         in_ch = str(m_obj.get("latest_chapter") or "")
-        if should_skip_fresh_detail(fresh_details_map, sid, m_id, in_ch):
+        if not force_bypass_fresh and should_skip_fresh_detail(fresh_details_map, sid, m_id, in_ch):
             skipped_fresh_keys.add(key)
             return False
 
-        if detail_count_by_src[sid] >= MAX_DETAIL_JOBS_PER_SOURCE:
+        if not force_bypass_fresh and detail_count_by_src[sid] >= MAX_DETAIL_JOBS_PER_SOURCE:
             return False
 
         detail_count_by_src[sid] += 1
@@ -1666,6 +1751,70 @@ def main():
         seen_page_keys.add(key)
         prefetch_jobs.append((s_obj, m_obj, c_obj))
 
+    # 2.1. سحب طابور بوابة الجاهزية الكامل (AR + EN) من cache_sync.php?action=staging_queue
+    staging_items = fetch_staging_queue(poster, API_KEY, max(STAGING_QUEUE_LIMIT, WARM_QUEUE_LIMIT))
+    staged_cf_details = 0
+    staged_cf_pages = 0
+    for st in staging_items:
+        w_sid = str(st.get("source_id") or "").strip().lower()
+        w_id = str(st.get("manga_id") or "").strip().strip("/")
+        c_sid = str(st.get("chapter_source") or w_sid).strip().lower()
+        c_id = str(st.get("chapter_id") or "").strip().strip("/")
+        needs_d = bool(st.get("needs_detail"))
+        needs_p = bool(st.get("needs_pages")) and bool(c_id)
+
+        if not w_sid or not w_id:
+            continue
+
+        # لو المصدر داخل CF_SOURCES نسحبه بـ curl_cffi؛ وإلا نمرره للسيرفر (force_server=1)
+        need_srv_d = False
+        need_srv_p = False
+
+        if needs_d:
+            if w_sid in src_map:
+                if add_detail_job(src_map[w_sid], {"id": w_id, "title": st.get("title") or w_id}, force_bypass_fresh=True):
+                    staged_cf_details += 1
+                    if src_map[w_sid].get("lang") == "ar":
+                        ar_priority_chapters_set.add((w_sid, w_id))
+            else:
+                need_srv_d = True
+
+        if needs_p:
+            if c_sid in src_map:
+                add_page_job(src_map[c_sid], {"id": w_id}, {"id": c_id})
+                staged_cf_pages += 1
+            else:
+                need_srv_p = True
+
+        if need_srv_d or need_srv_p:
+            server_side_staging_items.append({
+                "source_id": w_sid,
+                "manga_id": w_id,
+                "chapter_source": c_sid,
+                "chapter_id": c_id,
+                "needs_detail": need_srv_d,
+                "needs_pages": need_srv_p,
+            })
+
+    if staging_items:
+        print(
+            f"[STAGING_QUEUE] Loaded {len(staging_items)} items -> "
+            f"cf_details={staged_cf_details} | cf_pages={staged_cf_pages} | server_api_items={len(server_side_staging_items)}"
+        )
+
+    # 2.2. تسخين المصادر غير المحمية بـ CF من طابور البوابة (مثل drakescans_en / toongrab_en / azorafly)
+    if server_side_staging_items:
+        srv_ok = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            s_futs = [pool.submit(warm_server_side_item, it, API_KEY) for it in server_side_staging_items]
+            for sf in as_completed(s_futs):
+                label, d_ok, p_ok = sf.result()
+                if d_ok and p_ok:
+                    srv_ok += 1
+                print(f"[STAGING_SERVER] {label}: detail={d_ok} pages={p_ok}")
+        print(f"[STAGING_SERVER] Completed {srv_ok}/{len(server_side_staging_items)} API-engine items")
+
+    # 2.3. إضافة أحدث أعمال الصفحة الرئيسية لكل مصدر (مع تخطي المكيش الساري)
     for sid, items in results_by_source.items():
         if not items or sid not in src_map:
             continue
@@ -1686,20 +1835,7 @@ def main():
             if is_ar and m_id and (sid, m_id) not in skipped_fresh_keys:
                 ar_priority_chapters_set.add((sid, m_id))
 
-    # 3. إضافة الأعمال العربية المطلوبة في البحث أو الفاشلة بـ CF من طابور warm_queue
-    warm_items = fetch_ar_warm_queue(poster, API_KEY, WARM_QUEUE_LIMIT)
-    warm_added = 0
-    for wi in warm_items:
-        w_sid = str(wi.get("source_id") or "").strip().lower()
-        w_id = str(wi.get("manga_id") or "").strip().strip("/")
-        if w_sid in src_map and src_map[w_sid].get("lang") == "ar" and w_id:
-            if add_detail_job(src_map[w_sid], {"id": w_id, "title": wi.get("title") or w_id}):
-                ar_priority_chapters_set.add((w_sid, w_id))
-                warm_added += 1
-    if warm_items:
-        print(f"[WARM_QUEUE] Queued {warm_added}/{len(warm_items)} searched AR manga for detail caching")
-
-    # 4. توسّع تدريجي للكتالوج العربي (صفحة دوّارة من الأشهر 2..16 كل دورة)
+    # 3. توسّع تدريجي للكتالوج العربي (صفحة دوّارة من الأشهر 2..16 كل دورة)
     if AR_CATALOG_EXPAND_PER_SOURCE > 0 and ar_sources:
         rot_page = 2 + (int(time.time() // 1800) % 15)
         expanded_added = 0
@@ -1729,14 +1865,10 @@ def main():
                         expanded_added += 1
         print(f"[AR_EXPAND] Page {rot_page}: queued {expanded_added} additional popular AR works")
 
-    # توزيع دائري للمهام بين المصادر لتفادي إغراق أي دومين واحد
     detail_jobs = interleave_by_source(detail_jobs, lambda pair: pair[0]["id"])
+    print(f"[PLAN] detail_jobs={len(detail_jobs)} | skipped_fresh={len(skipped_fresh_keys)} | initial_page_jobs={len(prefetch_jobs)}")
 
-    print(
-        f"[PLAN] detail_jobs={len(detail_jobs)} | skipped_fresh={len(skipped_fresh_keys)} | initial_page_jobs={len(prefetch_jobs)}"
-    )
-
-    # 5. سحب تفاصيل الأعمال وقوائم الفصول الكاملة (action=detail)
+    # 4. سحب تفاصيل الأعمال وقوائم الفصول الكاملة (تُحفظ دائماً في sources_cache.sqlite)
     if detail_jobs:
         src_stats: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         details_ok = 0
@@ -1764,7 +1896,7 @@ def main():
             summary = ", ".join(f"{k}={v}" for k, v in sorted(src_stats[s_key].items()))
             print(f"[DETAILS_BY_SRC] {s_key}: {summary}")
 
-    # 6. سحب روابط صفحات الفصول (action=pages) بتوزيع دائري
+    # 5. سحب روابط صور الفصول (تُحفظ دائماً في chapter_pages_cache.sqlite عبر ingest)
     if prefetch_jobs:
         prefetch_jobs = interleave_by_source(prefetch_jobs, lambda tri: tri[0]["id"])
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
@@ -1777,12 +1909,12 @@ def main():
                     prefetched += 1
             print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} chapter page lists")
 
-    if not bg_entries:
-        print("No background detail/page entries to ingest.")
-        return
+    # 6. رفع الكاش الدائم (يطلق تلقائياً الأعمال الجاهزة من بوابة الجاهزية بوقتها الطبيعي)
+    if bg_entries:
+        post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=25, tag="BG_INGEST")
 
-    post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=25, tag="BG_INGEST")
-    warm_home_feeds(poster, API_KEY)
+    # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة
+    warm_home_feeds(poster, API_KEY, force_refresh=False)
 
 
 if __name__ == "__main__":
