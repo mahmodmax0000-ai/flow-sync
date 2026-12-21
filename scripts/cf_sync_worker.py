@@ -43,9 +43,16 @@ FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
 MAX_SERVER_STAGING_ITEMS = int(os.environ.get("MAX_SERVER_STAGING_ITEMS", "8"))
 SERVER_REQ_MIN_INTERVAL_SEC = float(os.environ.get("SERVER_REQ_MIN_INTERVAL_SEC", "1.4"))
 INGEST_BATCH_SIZE = int(os.environ.get("INGEST_BATCH_SIZE", "45"))
-HOSTINGER_FALLBACK_SOURCES = {"starz", "linkmanga_en"}
+HOSTINGER_FALLBACK_SOURCES = {"starz", "linkmanga_en", "lekmanga", "lionzmanga"}
 MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "12"))
 MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "12"))
+
+# المصادر العربية الإضافية التي تُكيش منها فقط الأعمال غير الموجودة في starz
+STARZ_DEDUP_SOURCES = {
+    s.strip().lower()
+    for s in os.environ.get("STARZ_DEDUP_SOURCES", "lionzmanga,lekmanga").split(",")
+    if s.strip()
+}
 
 DETAIL_TTL_AR_SEC = 86400
 DETAIL_TTL_EN_SEC = 86400
@@ -54,10 +61,11 @@ PAGES_TTL_SEC = 86400
 MIN_VALID_TS_MS = 1_577_836_800_000  # 2020-01-01T00:00:00Z
 MAX_FUTURE_SKEW_MS = 36 * 3_600_000
 
-# المصادر المفعّلة فقط (تم استبعاد yakshacomics_en المعطّل في config.php)
+# المصادر المفعّلة (تم تحديث دومين lekmanga إلى mangaleknet.com وإضافة lionzmanga.com)
 CF_SOURCES = [
     {"id": "starz", "base": "https://starzmanga.org", "engine": "madara", "lang": "ar"},
-    {"id": "lekmanga", "base": "https://mangalik.net", "engine": "madara", "lang": "ar"},
+    {"id": "lekmanga", "base": "https://mangaleknet.com", "engine": "madara", "lang": "ar"},
+    {"id": "lionzmanga", "base": "https://lionzmanga.com", "engine": "madara", "lang": "ar"},
     {"id": "olympustaff", "base": "https://fareeqx.com", "engine": "themesia", "lang": "ar"},
     {"id": "3asq", "base": "https://3asq.online", "engine": "madara", "lang": "ar"},
     {"id": "linkmanga", "base": "https://link-manga.net", "engine": "madara", "lang": "ar"},
@@ -70,6 +78,7 @@ CF_SOURCES = [
 ]
 
 ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+AR_NORM_MAP = str.maketrans("أإآٱةىؤئ", "اااايهوي")
 LOCKED_MARKERS = (
     "🔒", "🔐", "مقفل", "مدفوع", "عملات", "كوين", "premium", "locked",
     "early access", "vip", "coin", "fastpass", "premium-block", "fa-lock"
@@ -354,6 +363,15 @@ def title_from_slug(slug: str) -> str:
     s = re.sub(r"[-_]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s.title() if s else slug
+
+
+def compact_work_key(text: str) -> str:
+    s = unquote((text or "").strip()).translate(ARABIC_DIGITS).translate(AR_NORM_MAP).lower()
+    s = re.sub(r"^r\d+-", "", s)
+    s = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", s)
+    s = re.sub(r"\b(the|a|an|of|manhwa|manga|manhua|webtoon|comic|scans?|مانجا|مانهوا|مانها)\b", " ", s)
+    s = re.sub(r"[^a-z0-9\u0621-\u064A]+", "", s)
+    return s
 
 
 def get_text_without_badges(el) -> str:
@@ -954,7 +972,8 @@ def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str
     soup = BeautifulSoup(html, "html.parser")
     selectors = (
         "#readerarea img, .reading-content img, .chapter-images img, "
-        ".chapter-content img, .page-break img, article img, main img"
+        ".chapter-content img, .page-break img, img.wp-manga-chapter-img, "
+        "img[id^='image-'], article img, main img"
         if engine != "mangatik"
         else ".chapter-images img, .reader-images img, .manga-reader img, main img, article img"
     )
@@ -971,6 +990,21 @@ def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str
                     seen.add(full)
                     dom_urls.append(full)
                 break
+
+    if not dom_urls:
+        for img in soup.find_all("img"):
+            for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "src"):
+                val = (img.get(attr) or "").strip()
+                if not val:
+                    continue
+                low = val.lower()
+                if any(h in low for h in ("tempmanhwa.", "tempsolo.", "mangalik.", "/manga/arb", "/data/manga_", "/wp-manga/data/")):
+                    full = urljoin(base_url + "/", val.replace(" ", "%20"))
+                    if is_valid_img_url(full) and full not in seen:
+                        seen.add(full)
+                        dom_urls.append(full)
+                    break
+
     return dom_urls if len(dom_urls) >= len(js_urls) else js_urls
 
 
@@ -1252,7 +1286,6 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
                     manga_id,
                 )
                 if not chapters:
-                    # مسار احتياطي لمواقع Team-X / Fareeqx التي تضع الفصول في روابط /series/{slug}/{ch}
                     chapters = parse_chapter_rows_from_soup(
                         soup,
                         f"a[href*='/series/{manga_id}/'], a[href*='/manga/{manga_id}/']",
@@ -1385,7 +1418,7 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
 
 
 def fallback_detail_via_hostinger(poster, source_id: str, manga_id: str, api_key: str) -> tuple[bool, list[dict], bool]:
-    """توجيه سحب صفحة عمل (starz / linkmanga_en) لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
+    """توجيه سحب صفحة عمل لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
     try:
         r = server_request_with_retry(
             poster,
@@ -1411,7 +1444,7 @@ def fallback_detail_via_hostinger(poster, source_id: str, manga_id: str, api_key
 
 
 def fallback_pages_via_hostinger(poster, source_id: str, manga_id: str, chapter_id: str, api_key: str) -> tuple[bool, int, bool]:
-    """توجيه سحب صور فصل (starz / linkmanga_en) لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
+    """توجيه سحب صور فصل لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
     try:
         r = server_request_with_retry(
             poster,
@@ -1437,11 +1470,6 @@ def fallback_pages_via_hostinger(poster, source_id: str, manga_id: str, chapter_
 
 
 def warm_server_side_item(poster, item: dict, api_key: str) -> tuple[str, bool, bool, bool]:
-    """
-    تسخين أعمال المصادر غير الموجودة في CF_SOURCES أو المحظورة على IP الخاص بـ GitHub
-    بهدوء عبر سيرفر Hostinger (force_server=1) مع تهدئة تلقائية لمنع HTTP 429.
-    يرجع (label, detail_ok, pages_ok, hit_429)
-    """
     sid = str(item.get("source_id") or "").strip().lower()
     mid = str(item.get("manga_id") or "").strip()
     c_src = str(item.get("chapter_source") or sid).strip().lower()
@@ -1632,6 +1660,138 @@ def fetch_fresh_details_map(poster, api_key: str, min_remaining_sec: int) -> dic
     return {}
 
 
+# =============================================================================
+# STARZ DEDUP INDEX — استبعاد الأعمال الموجودة مسبقاً في starz للمصادر الإضافية
+# =============================================================================
+
+def fetch_starz_index(
+    poster,
+    api_key: str,
+    fresh_details_map: dict[str, dict],
+    live_starz_items: list[dict],
+) -> tuple[set[str], set[str]]:
+    """يبني فهرساً محلياً سريعاً (slugs + compact keys) لكل أعمال starz المكيشة والحالية"""
+    slugs: set[str] = set()
+    compact_keys: set[str] = set()
+
+    def _add(slug: str, title: str = "") -> None:
+        s = (slug or "").strip().lower()
+        if s:
+            slugs.add(s)
+            ck = compact_work_key(s)
+            if len(ck) >= 3:
+                compact_keys.add(ck)
+        if title:
+            tk_val = compact_work_key(title)
+            if len(tk_val) >= 3:
+                compact_keys.add(tk_val)
+
+    for k in fresh_details_map.keys():
+        if k.startswith(f"{PRIMARY_SOURCE_ID}|"):
+            _add(k.split("|", 1)[1])
+
+    for it in live_starz_items:
+        _add(str(it.get("id") or ""), str(it.get("title") or ""))
+
+    try:
+        r = server_request_with_retry(
+            poster,
+            "GET",
+            CACHE_SYNC_ENDPOINT,
+            api_key,
+            params={"action": "manifest", "source": PRIMARY_SOURCE_ID},
+            timeout=25,
+            max_attempts=3,
+        )
+        if r is not None and r.status_code == 200:
+            payload = r.json()
+            works = payload.get("works") if isinstance(payload.get("works"), dict) else {}
+            for w_slug, w_meta in works.items():
+                w_title = str(w_meta.get("title") or "") if isinstance(w_meta, dict) else ""
+                _add(str(w_slug), w_title)
+    except Exception as e:
+        print(f"[STARZ_INDEX] Manifest skip: {type(e).__name__}")
+
+    print(f"[STARZ_INDEX] Loaded {len(slugs):,} slugs / {len(compact_keys):,} normalized keys for '{PRIMARY_SOURCE_ID}'")
+    return slugs, compact_keys
+
+
+def filter_out_starz_works(
+    poster,
+    api_key: str,
+    items: list[dict],
+    starz_slugs: set[str],
+    starz_keys: set[str],
+    use_server_batch_match: bool = True,
+) -> tuple[list[dict], int]:
+    """
+    يُبقي فقط الأعمال غير الموجودة في starz (فحص محلي بالـ slug/الاسم ثم مطابقة ذكية عبر batch_match على السيرفر).
+    """
+    if not items:
+        return [], 0
+
+    survivors: list[dict] = []
+    skipped = 0
+
+    for it in items:
+        slug = str(it.get("id") or "").strip().lower()
+        title = str(it.get("title") or "").strip()
+        if not slug:
+            continue
+        ck_s = compact_work_key(slug)
+        ck_t = compact_work_key(title)
+        if slug in starz_slugs or (ck_s and ck_s in starz_keys) or (ck_t and ck_t in starz_keys):
+            skipped += 1
+            continue
+        survivors.append(it)
+
+    if not survivors or not use_server_batch_match:
+        return survivors, skipped
+
+    # مطابقة إضافية عبر catalog_index في sources.php لاكتشاف الأعمال التي اختلف الـ slug فيها عن starz
+    try:
+        query_items = [
+            {"title": str(it.get("title") or ""), "slug": str(it.get("id") or "")}
+            for it in survivors[:250]
+        ]
+        r = server_request_with_retry(
+            poster,
+            "POST",
+            f"{API_ENDPOINT}?action=batch_match",
+            api_key,
+            json_body={"lang": "ar", "items": query_items},
+            timeout=20,
+            max_attempts=2,
+        )
+        if r is not None and r.status_code == 200:
+            payload = r.json()
+            if payload.get("ok") and isinstance(payload.get("matched"), list):
+                starz_matched_queries: set[str] = set()
+                for m in payload["matched"]:
+                    match_obj = m.get("match") if isinstance(m, dict) else None
+                    if isinstance(match_obj, dict) and str(match_obj.get("source_id") or "").lower() == PRIMARY_SOURCE_ID:
+                        q_str = str(m.get("query") or "").strip()
+                        if q_str:
+                            starz_matched_queries.add(q_str.lower())
+                            ck_q = compact_work_key(q_str)
+                            if ck_q:
+                                starz_keys.add(ck_q)
+                if starz_matched_queries:
+                    final_items: list[dict] = []
+                    for it in survivors:
+                        t_low = str(it.get("title") or "").strip().lower()
+                        s_low = str(it.get("id") or "").strip().lower()
+                        if (t_low and t_low in starz_matched_queries) or (s_low and s_low in starz_matched_queries):
+                            skipped += 1
+                            continue
+                        final_items.append(it)
+                    return final_items, skipped
+    except Exception as e:
+        print(f"[STARZ_BATCH_MATCH] Skip: {type(e).__name__}")
+
+    return survivors, skipped
+
+
 def should_skip_fresh_detail(
     fresh_map: dict[str, dict],
     source_id: str,
@@ -1805,9 +1965,24 @@ def main():
             dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
             print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
+    # 1.2. بناء فهرس starz وتصفية المصادر الإضافية (lionzmanga / lekmanga) للإبقاء فقط على الأعمال غير الموجودة في starz
+    starz_slugs, starz_keys = fetch_starz_index(
+        poster, API_KEY, fresh_details_map, results_by_source.get(PRIMARY_SOURCE_ID, [])
+    )
+    filtered_results_by_source: dict[str, list[dict]] = {}
+    for sid, items in results_by_source.items():
+        if sid in STARZ_DEDUP_SOURCES and items:
+            kept, skipped_starz = filter_out_starz_works(
+                poster, API_KEY, items, starz_slugs, starz_keys, use_server_batch_match=True
+            )
+            filtered_results_by_source[sid] = kept
+            print(f"[STARZ_FILTER] {sid}: kept={len(kept)} exclusive/missing | skipped_in_starz={skipped_starz}")
+        else:
+            filtered_results_by_source[sid] = items
+
     # 1.5. الرفع المبكر للرئيسية (يسجّل أي فصول جديدة في بوابة الانتظار is_ready=0 بوقتها الطبيعي)
     early_entries: list[dict] = []
-    for sid, items in results_by_source.items():
+    for sid, items in filtered_results_by_source.items():
         if not items or sid not in src_map:
             continue
         early_entries.append({
@@ -1870,10 +2045,20 @@ def main():
     ar_priority_chapters_set: set[tuple[str, str]] = set()
     server_side_staging_items: list[dict] = []
 
+    def is_duplicate_in_starz(sid: str, m_id: str, title: str = "") -> bool:
+        if sid not in STARZ_DEDUP_SOURCES:
+            return False
+        s_low = (m_id or "").strip().lower()
+        ck_s = compact_work_key(s_low)
+        ck_t = compact_work_key(title)
+        return (s_low in starz_slugs) or bool(ck_s and ck_s in starz_keys) or bool(ck_t and ck_t in starz_keys)
+
     def add_detail_job(s_obj: dict, m_obj: dict, force_bypass_fresh: bool = False) -> bool:
         sid = s_obj["id"]
         m_id = (m_obj.get("id") or "").strip().strip("/")
         if not m_id:
+            return False
+        if is_duplicate_in_starz(sid, m_id, str(m_obj.get("title") or "")):
             return False
         key = (sid, m_id)
         if key in seen_detail_keys:
@@ -1897,6 +2082,8 @@ def main():
         c_id = (c_obj.get("id") or "").strip().strip("/")
         if not m_id or not c_id:
             return
+        if is_duplicate_in_starz(s_obj["id"], m_id, str(m_obj.get("title") or "")):
+            return
         key = (s_obj["id"], m_id, c_id)
         if key in seen_page_keys:
             return
@@ -1917,8 +2104,9 @@ def main():
 
         if not w_sid or not w_id:
             continue
+        if is_duplicate_in_starz(w_sid, w_id, str(st.get("title") or "")):
+            continue
 
-        # لو المصدر داخل CF_SOURCES نسحبه بـ curl_cffi؛ وإلا نمرره للسيرفر (force_server=1)
         need_srv_d = False
         need_srv_p = False
 
@@ -1933,7 +2121,7 @@ def main():
 
         if needs_p:
             if c_sid in src_map and (results_by_source.get(c_sid) or c_sid not in ("starz", "linkmanga_en")):
-                add_page_job(src_map[c_sid], {"id": w_id}, {"id": c_id})
+                add_page_job(src_map[c_sid], {"id": w_id, "title": st.get("title") or w_id}, {"id": c_id})
                 staged_cf_pages += 1
             else:
                 need_srv_p = True
@@ -1949,7 +2137,6 @@ def main():
                 "needs_pages": need_srv_p,
             })
 
-    # الأولوية القصوى لعناصر timeline_staging قبل warm_queue، مع سقف آمن لكل دورة لمنع 429
     server_side_staging_items.sort(key=lambda x: 0 if x["origin"] == "timeline_staging" else 1)
     capped_srv_items = server_side_staging_items[:MAX_SERVER_STAGING_ITEMS]
 
@@ -1960,7 +2147,7 @@ def main():
             f"server_api_items={len(capped_srv_items)}/{len(server_side_staging_items)}"
         )
 
-    # 2.2. تسخين المصادر غير المحمية بـ CF بالتتابع الهادئ (1 طلب كل 1.4 ثانية) لتفادي 429 نهائياً
+    # 2.2. تسخين المصادر غير المحمية بـ CF بالتتابع الهادئ لتفادي 429 نهائياً
     if capped_srv_items:
         srv_ok = 0
         for it in capped_srv_items:
@@ -1973,8 +2160,8 @@ def main():
                 break
         print(f"[STAGING_SERVER] Completed {srv_ok}/{len(capped_srv_items)} API-engine items")
 
-    # 2.3. إضافة أحدث أعمال الصفحة الرئيسية لكل مصدر (مع تخطي المكيش الساري)
-    for sid, items in results_by_source.items():
+    # 2.3. إضافة أحدث أعمال الصفحة الرئيسية لكل مصدر (بعد تصفية الموجود في starz للمصادر الإضافية)
+    for sid, items in filtered_results_by_source.items():
         if not items or sid not in src_map:
             continue
         s_obj = src_map[sid]
@@ -1994,7 +2181,7 @@ def main():
             if is_ar and m_id and (sid, m_id) not in skipped_fresh_keys:
                 ar_priority_chapters_set.add((sid, m_id))
 
-    # 3. توسّع تدريجي للكتالوج العربي (صفحة دوّارة من الأشهر 2..16 كل دورة)
+    # 3. توسّع تدريجي للكتالوج العربي (مع استبعاد أي عمل موجود في starz لمصدري lionzmanga و lekmanga)
     if AR_CATALOG_EXPAND_PER_SOURCE > 0 and ar_sources:
         rot_page = 2 + (int(time.time() // 1800) % 15)
         expanded_added = 0
@@ -2003,6 +2190,14 @@ def main():
             for cf in as_completed(c_futures):
                 c_sid, c_items = cf.result()
                 if not c_items or c_sid not in src_map:
+                    continue
+                if c_sid in STARZ_DEDUP_SOURCES:
+                    c_items, sk_cnt = filter_out_starz_works(
+                        poster, API_KEY, c_items, starz_slugs, starz_keys, use_server_batch_match=True
+                    )
+                    if sk_cnt:
+                        print(f"[AR_EXPAND_FILTER] {c_sid} p{rot_page}: kept={len(c_items)} | skipped_in_starz={sk_cnt}")
+                if not c_items:
                     continue
                 bg_entries.append({
                     "source_id": c_sid,
@@ -2069,12 +2264,12 @@ def main():
             summary = ", ".join(f"{k}={v}" for k, v in sorted(src_stats[s_key].items()))
             print(f"[DETAILS_BY_SRC] {s_key}: {summary}")
 
-    # 4.5. مسار احتياطي لسيرفر Hostinger عند حظر تفاصيل starz / linkmanga_en بـ cf_403 على GitHub
+    # 4.5. مسار احتياطي لسيرفر Hostinger عند حظر التفاصيل بـ cf_403 على GitHub
     if hostinger_detail_fallbacks:
         capped_det_fb = hostinger_detail_fallbacks[:MAX_HOSTINGER_DETAIL_FALLBACKS]
         print(
             f"[HOSTINGER_DETAIL_FALLBACK] Routing {len(capped_det_fb)}/{len(hostinger_detail_fallbacks)} "
-            f"CF-blocked primary detail(s) to Hostinger (force_server=1)"
+            f"CF-blocked detail(s) to Hostinger (force_server=1)"
         )
         fb_det_ok = 0
         for fb_sid, fb_mid in capped_det_fb:
@@ -2116,12 +2311,12 @@ def main():
                         hostinger_page_fallbacks.append((fb_sid, fb_mid, fb_cid))
             print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} chapter page lists")
 
-    # 5.5. مسار احتياطي لسيرفر Hostinger عند حظر صور فصول starz / linkmanga_en بـ cf_403 على GitHub
+    # 5.5. مسار احتياطي لسيرفر Hostinger عند حظر صور الفصول بـ cf_403 على GitHub
     if hostinger_page_fallbacks:
         capped_pg_fb = hostinger_page_fallbacks[:MAX_HOSTINGER_PAGE_FALLBACKS]
         print(
             f"[HOSTINGER_PAGE_FALLBACK] Routing {len(capped_pg_fb)}/{len(hostinger_page_fallbacks)} "
-            f"CF-blocked primary chapter(s) to Hostinger (force_server=1)"
+            f"CF-blocked chapter(s) to Hostinger (force_server=1)"
         )
         fb_pg_ok = 0
         for fb_sid, fb_mid, fb_cid in capped_pg_fb:
