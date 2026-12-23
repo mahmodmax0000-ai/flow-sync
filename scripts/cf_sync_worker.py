@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import queue
 import random
@@ -43,7 +44,7 @@ FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
 MAX_SERVER_STAGING_ITEMS = int(os.environ.get("MAX_SERVER_STAGING_ITEMS", "8"))
 SERVER_REQ_MIN_INTERVAL_SEC = float(os.environ.get("SERVER_REQ_MIN_INTERVAL_SEC", "1.4"))
 INGEST_BATCH_SIZE = int(os.environ.get("INGEST_BATCH_SIZE", "45"))
-HOSTINGER_FALLBACK_SOURCES = {"starz", "linkmanga_en", "lekmanga", "lionzmanga"}
+HOSTINGER_FALLBACK_SOURCES = {"starz", "azorafly", "linkmanga_en", "lekmanga", "lionzmanga"}
 MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "12"))
 MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "12"))
 COVER_FIX_PROBE_LIMIT = int(os.environ.get("COVER_FIX_PROBE_LIMIT", "35"))
@@ -62,9 +63,10 @@ PAGES_TTL_SEC = 86400
 MIN_VALID_TS_MS = 1_577_836_800_000  # 2020-01-01T00:00:00Z
 MAX_FUTURE_SKEW_MS = 36 * 3_600_000
 
-# المصادر المفعّلة (تم تحديث دومين lekmanga إلى mangaleknet.com وإضافة lionzmanga.com)
+# المصادر المفعّلة (تمت إضافة azorafly بمحرك iken_api خارج تصفية ستارز لتكيش فصوله الأحدث مباشرةً)
 CF_SOURCES = [
     {"id": "starz", "base": "https://starzmanga.org", "engine": "madara", "lang": "ar"},
+    {"id": "azorafly", "base": "https://azorafly.com", "api_host": "https://api.azorafly.com", "engine": "iken_api", "lang": "ar"},
     {"id": "lekmanga", "base": "https://mangaleknet.com", "engine": "madara", "lang": "ar"},
     {"id": "lionzmanga", "base": "https://lionzmanga.com", "engine": "madara", "lang": "ar"},
     {"id": "olympustaff", "base": "https://fareeqx.com", "engine": "themesia", "lang": "ar"},
@@ -1137,6 +1139,414 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
     return items[:25]
 
 
+
+_IKEN_POST_IDS_LOCK = threading.Lock()
+_IKEN_POST_IDS: dict[tuple[str, str], str] = {}
+
+
+def remember_iken_post_id(source_id: str, slug: str, post_id) -> None:
+    if not source_id or not slug or post_id is None:
+        return
+    pid = str(post_id).strip()
+    if pid:
+        with _IKEN_POST_IDS_LOCK:
+            _IKEN_POST_IDS[(source_id, slug.strip().lower())] = pid
+
+
+def lookup_iken_post_id(source_id: str, slug: str) -> str:
+    with _IKEN_POST_IDS_LOCK:
+        return _IKEN_POST_IDS.get((source_id, slug.strip().lower()), "")
+
+
+def iken_api_host_for(src: dict) -> str:
+    base = src["base"].rstrip("/")
+    explicit = str(src.get("api_host") or "").strip().rstrip("/")
+    parsed = urlparse(base)
+    host = (parsed.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if explicit:
+        exp_host = (urlparse(explicit).netloc or "").lower()
+        if host and exp_host.endswith(host):
+            return explicit
+    return f"https://api.{host}" if host else base
+
+
+def iken_api_headers(referer: str) -> dict[str, str]:
+    origin = referer.rstrip("/")
+    return {
+        "Referer": origin + "/",
+        "Origin": origin,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+    }
+
+
+def is_iken_chapter_locked(ch_obj: dict) -> bool:
+    if not isinstance(ch_obj, dict):
+        return True
+    if ch_obj.get("isLocked") is True or ch_obj.get("is_locked") is True or ch_obj.get("locked") is True:
+        return True
+    if ch_obj.get("isPaid") is True or ch_obj.get("isPremium") is True:
+        return True
+    try:
+        if float(ch_obj.get("price") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    status = str(ch_obj.get("chapterStatus") or ch_obj.get("status") or "").strip().upper()
+    if status in ("LOCKED", "PREMIUM", "PAID", "PRIVATE", "DRAFT"):
+        return True
+    return False
+
+
+def parse_iken_chapters_list(
+    raw_chapters: list,
+    slug: str,
+    source_id: str,
+    lang: str,
+    now_ms: int,
+) -> list[dict]:
+    chapters: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for idx, ch in enumerate(raw_chapters or []):
+        if not isinstance(ch, dict) or is_iken_chapter_locked(ch):
+            continue
+        ch_slug = str(ch.get("slug") or "").strip().strip("/")
+        raw_num = ch.get("number")
+        ch_num = ""
+        if raw_num is not None and str(raw_num).strip() != "":
+            num_s = str(raw_num).strip()
+            if num_s.endswith(".0"):
+                num_s = num_s[:-2]
+            ch_num = num_s
+        ch_title_raw = str(ch.get("title") or ch.get("chapterTitle") or "").strip()
+        if not ch_num:
+            ch_num = extract_ch_num_str(ch_title_raw, ch_slug)
+        if not ch_slug and ch_num:
+            ch_slug = f"chapter-{ch_num.replace('.', '-')}"
+        if not ch_slug:
+            continue
+
+        rel_id = ch_slug if "/" in ch_slug else f"{slug}/{ch_slug}"
+        if rel_id in seen_ids:
+            continue
+        seen_ids.add(rel_id)
+
+        pub_raw = str(ch.get("createdAt") or ch.get("updatedAt") or ch.get("publishAt") or "").strip()
+        ch_ts = parse_relative_ts_ms(pub_raw, now_ms - idx * 100)
+        if ch_title_raw and ch_num and ch_num not in ch_title_raw:
+            disp_title = f"{format_chapter_fallback_title(ch_num, lang)} - {ch_title_raw}"
+        else:
+            disp_title = ch_title_raw or format_chapter_fallback_title(ch_num or str(idx + 1), lang)
+
+        chapters.append({
+            "id": rel_id,
+            "chapter": ch_num or str(idx + 1),
+            "title": disp_title,
+            "language": lang,
+            "publish_at": pub_raw,
+            "added_timestamp_ms": ch_ts,
+            "support_source_id": source_id,
+        })
+
+    chapters.sort(key=lambda c: (parse_ch_float(c.get("chapter")), int(c.get("added_timestamp_ms") or 0)), reverse=True)
+    return chapters
+
+
+def parse_iken_posts(
+    posts: list,
+    base_url: str,
+    source_id: str,
+    lang: str,
+    now_ms: int,
+) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for idx, post in enumerate(posts or []):
+        if not isinstance(post, dict):
+            continue
+        if post.get("isNovel") is True:
+            continue
+        p_type = str(post.get("postType") or post.get("seriesType") or "").strip().upper()
+        if "NOVEL" in p_type:
+            continue
+
+        slug = str(post.get("slug") or "").strip().strip("/")
+        if not slug or slug in seen:
+            continue
+        seen.add(slug)
+
+        remember_iken_post_id(source_id, slug, post.get("id"))
+        remember_manga_url(source_id, slug, f"{base_url.rstrip('/')}/series/{slug}")
+
+        title = str(post.get("postTitle") or post.get("title") or "").strip()
+        if not title or is_badge_title(title):
+            title = title_from_slug(slug)
+        if is_cf_blocked("", title):
+            continue
+
+        raw_cov = str(post.get("featuredImage") or post.get("cover") or post.get("thumbnail") or "").strip()
+        cover = normalize_safe_cover_url(urljoin(base_url + "/", raw_cov)) if raw_cov else None
+        if cover and not is_valid_img_url(cover):
+            cover = None
+
+        chapters = parse_iken_chapters_list(post.get("chapters") or [], slug, source_id, lang, now_ms - idx * 200)
+        post_ts = parse_relative_ts_ms(str(post.get("updatedAt") or post.get("createdAt") or ""), now_ms - idx * 200)
+        best_ts = max([post_ts] + [int(c.get("added_timestamp_ms") or 0) for c in chapters], default=0)
+        latest_ch = chapters[0]["chapter"] if chapters else ""
+
+        items.append({
+            "id": slug,
+            "title": title,
+            "title_key": normalize_title_key(title),
+            "cover": cover,
+            "source_id": source_id,
+            "latest_chapter": latest_ch,
+            "updated_at_ms": best_ts,
+            "latest_chapters": chapters[:3],
+        })
+    return items[:25]
+
+
+def extract_iken_chapter_images(html_text: str, base_url: str, manga_id: str = "") -> list[str]:
+    """استخراج صور فصل Iken بالترتيب الصحيح من JSON/RSC أو DOM مع استبعاد صور الغلاف /featured/."""
+    ordered: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+
+    def _is_page_img(u: str) -> bool:
+        if not is_valid_img_url(u):
+            return False
+        low = u.lower()
+        if any(bad in low for bad in ("/featured/", "/banners/", "/avatars/", "/logos/", "favicon", "discord")):
+            return False
+        return True
+
+    # 1) فك سلاسل Next.js RSC المهربة (\"images\":[{\"url\":\"...\",\"order\":1}]) أو JSON العادي
+    unescaped = html_text.replace('\\"', '"').replace("\\/", "/")
+    for arr_txt in re.findall(r'"images"\s*:\s*\[([^\]]{15,500000})\]', unescaped, re.I):
+        try:
+            decoded = json.loads("[" + arr_txt + "]")
+            if isinstance(decoded, list):
+                for idx_i, obj in enumerate(decoded):
+                    if isinstance(obj, dict):
+                        raw_u = str(obj.get("url") or obj.get("src") or obj.get("image") or "").strip()
+                        try:
+                            ord_v = int(obj.get("order") if obj.get("order") is not None else idx_i)
+                        except (TypeError, ValueError):
+                            ord_v = idx_i
+                    elif isinstance(obj, str):
+                        raw_u, ord_v = obj.strip(), idx_i
+                    else:
+                        continue
+                    if not raw_u:
+                        continue
+                    full = normalize_safe_cover_url(urljoin(base_url + "/", raw_u))
+                    if _is_page_img(full) and full not in seen:
+                        seen.add(full)
+                        ordered.append((ord_v, len(ordered), full))
+        except Exception:
+            for idx_i, raw_u in enumerate(re.findall(r'"url"\s*:\s*"(https?://[^"]+)"', arr_txt, re.I)):
+                full = normalize_safe_cover_url(raw_u)
+                if _is_page_img(full) and full not in seen:
+                    seen.add(full)
+                    ordered.append((idx_i, len(ordered), full))
+
+    if len(ordered) >= 2:
+        ordered.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in ordered]
+
+    # 2) مطابقة مباشرة لمسار /upload/series/{manga_id}/ داخل الصفحة
+    urls: list[str] = []
+    seen2: set[str] = set()
+    for raw_u in re.findall(r'https?://[^"\'\s<>\\]+/upload/series/[^"\'\s<>\\]+\.(?:webp|jpe?g|png|avif)(?:\?[^"\'\s<>\\]*)?', unescaped, re.I):
+        full = normalize_safe_cover_url(raw_u)
+        if _is_page_img(full) and full not in seen2:
+            if not manga_id or f"/{manga_id.lower()}/" in full.lower() or "page-" in full.lower():
+                seen2.add(full)
+                urls.append(full)
+    if len(urls) >= 2:
+        return urls
+
+    # 3) احتياطي DOM عبر extract_chapter_page_urls العام مع تصفية /featured/
+    dom = extract_chapter_page_urls(html_text, base_url, "iken_api")
+    return [u for u in dom if _is_page_img(u)]
+
+
+def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]:
+    sid = src["id"]
+    manga_id = (item.get("id") or "").strip().strip("/")
+    if not manga_id:
+        return sid, None, "invalid"
+
+    guard = get_source_guard(sid)
+    if guard.is_tripped():
+        return sid, None, "cb_skipped"
+
+    t0 = time.time()
+    base = src["base"].rstrip("/")
+    api_host = iken_api_host_for(src)
+    lang = src.get("lang") or "ar"
+    now_ms = int(t0 * 1000)
+
+    with guard.semaphore:
+        if guard.is_tripped():
+            return sid, None, "cb_skipped"
+        session = guard.acquire_session()
+        discard_session = False
+        try:
+            post_obj: dict = {}
+            post_id = lookup_iken_post_id(sid, manga_id)
+            raw_chapters: list = []
+            hdrs_api = iken_api_headers(base)
+            last_reason = "iken_detail_empty"
+
+            # أ) محاولة endpoint المباشر /api/post?postSlug=
+            for post_url in (
+                f"{api_host}/api/post?postSlug={manga_id}",
+                f"{base}/api/post?postSlug={manga_id}",
+            ):
+                try:
+                    guard.pace()
+                    r = session.get(post_url, headers=hdrs_api, timeout=DETAIL_TIMEOUT_SEC)
+                    if r.status_code in (403, 429, 503):
+                        last_reason = f"cf_{r.status_code}"
+                        discard_session = True
+                        break
+                    if r.status_code == 200 and r.text:
+                        j = r.json()
+                        cand = j.get("post") if isinstance(j, dict) and isinstance(j.get("post"), dict) else (j if isinstance(j, dict) and j.get("slug") else None)
+                        if isinstance(cand, dict):
+                            post_obj = cand
+                            if cand.get("id") is not None:
+                                post_id = str(cand["id"]).strip()
+                                remember_iken_post_id(sid, manga_id, post_id)
+                            if isinstance(cand.get("chapters"), list) and cand["chapters"]:
+                                raw_chapters = cand["chapters"]
+                            break
+                except Exception:
+                    continue
+
+            # ب) إذا لم نحصل على post_id بعد، نبحث عنه عبر /api/query ثم صفحة HTML
+            if not post_id:
+                q_term = str(item.get("title") or manga_id.replace("-", " ")).strip()
+                try:
+                    guard.pace()
+                    rq = session.get(
+                        f"{api_host}/api/query",
+                        params={"page": "1", "perPage": "12", "searchTerm": q_term},
+                        headers=hdrs_api,
+                        timeout=DETAIL_TIMEOUT_SEC,
+                    )
+                    if rq.status_code == 200 and rq.text:
+                        posts = (rq.json() or {}).get("posts") or []
+                        for p in posts:
+                            if isinstance(p, dict) and str(p.get("slug") or "").strip().lower() == manga_id.lower():
+                                post_obj = post_obj or p
+                                if p.get("id") is not None:
+                                    post_id = str(p["id"]).strip()
+                                    remember_iken_post_id(sid, manga_id, post_id)
+                                break
+                except Exception:
+                    pass
+
+            if not post_id:
+                try:
+                    guard.pace()
+                    rh = session.get(f"{base}/series/{manga_id}", headers=browser_headers(f"{base}/"), timeout=DETAIL_TIMEOUT_SEC)
+                    if rh.status_code == 200 and rh.text and not is_cf_blocked(rh.text):
+                        unesc = rh.text.replace('\\"', '"')
+                        m_pid = re.search(r'"postId"\s*:\s*(\d+)', unesc) or re.search(
+                            rf'"id"\s*:\s*(\d+)\s*,\s*"slug"\s*:\s*"{re.escape(manga_id)}"', unesc, re.I
+                        )
+                        if m_pid:
+                            post_id = m_pid.group(1)
+                            remember_iken_post_id(sid, manga_id, post_id)
+                except Exception:
+                    pass
+
+            # ج) جلب قائمة الفصول الكاملة عبر /api/chapters?postId=...
+            if post_id and len(raw_chapters) < 5:
+                for ch_url in (
+                    f"{api_host}/api/chapters?postId={post_id}&skip=0&take=1000&order=desc",
+                    f"{base}/api/chapters?postId={post_id}&skip=0&take=1000&order=desc",
+                ):
+                    try:
+                        guard.pace()
+                        rc = session.get(ch_url, headers=hdrs_api, timeout=DETAIL_TIMEOUT_SEC)
+                        if rc.status_code in (403, 429, 503):
+                            last_reason = f"cf_{rc.status_code}"
+                            discard_session = True
+                            break
+                        if rc.status_code == 200 and rc.text:
+                            jc = rc.json()
+                            chs_list = None
+                            if isinstance(jc, dict):
+                                if isinstance(jc.get("post"), dict) and isinstance(jc["post"].get("chapters"), list):
+                                    chs_list = jc["post"]["chapters"]
+                                    if not post_obj:
+                                        post_obj = jc["post"]
+                                elif isinstance(jc.get("chapters"), list):
+                                    chs_list = jc["chapters"]
+                            elif isinstance(jc, list):
+                                chs_list = jc
+                            if chs_list:
+                                raw_chapters = chs_list
+                                break
+                    except Exception:
+                        continue
+
+            chapters = parse_iken_chapters_list(raw_chapters, manga_id, sid, lang, now_ms)
+            if not chapters:
+                if last_reason.startswith("cf_"):
+                    guard.record_block(last_reason)
+                return sid, None, last_reason if last_reason.startswith("cf_") else "no_chapters"
+
+            title = str(post_obj.get("postTitle") or post_obj.get("title") or item.get("title") or title_from_slug(manga_id)).strip()
+            raw_cov = str(post_obj.get("featuredImage") or post_obj.get("cover") or item.get("cover") or "").strip()
+            cover = normalize_safe_cover_url(urljoin(base + "/", raw_cov)) if raw_cov else None
+            if cover and not is_valid_img_url(cover):
+                cover = None
+            desc = re.sub(r"<[^>]+>", " ", str(post_obj.get("postContent") or post_obj.get("description") or "")).strip()
+            desc = re.sub(r"\s+", " ", desc)
+            status = str(post_obj.get("seriesStatus") or post_obj.get("postStatus") or "").strip()
+            genres = [
+                str(g.get("name") if isinstance(g, dict) else g).strip()
+                for g in (post_obj.get("genres") or [])
+                if (g.get("name") if isinstance(g, dict) else g)
+            ]
+
+            guard.record_success()
+            ms = int((time.time() - t0) * 1000)
+            entry = {
+                "source_id": sid,
+                "action": "detail",
+                "params": {"id": manga_id},
+                "ttl_sec": DETAIL_TTL_AR_SEC if lang == "ar" else DETAIL_TTL_EN_SEC,
+                "data": {
+                    "ok": True,
+                    "source_id": sid,
+                    "latency_ms": ms,
+                    "detail": {
+                        "id": manga_id,
+                        "title": title,
+                        "cover": cover,
+                        "description": desc,
+                        "status": status,
+                        "genres": genres,
+                    },
+                    "chapters": chapters,
+                    "count": len(chapters),
+                    "synced_by": "github_actions_iken_detail",
+                },
+            }
+            return sid, entry, "ok"
+        finally:
+            guard.release_session(session, discard=discard_session)
+
+
 def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str]:
     js_urls: list[str] = []
     seen_js: set[str] = set()
@@ -1381,6 +1791,8 @@ def fetch_all_madara_chapters(
 
 
 def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]:
+    if src.get("engine") == "iken_api":
+        return prefetch_iken_detail_entry(src, item)
     sid = src["id"]
     manga_id = (item.get("id") or "").strip().strip("/")
     if not manga_id:
@@ -1547,6 +1959,13 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
             f"{base}/manga/{clean_rel}/",
             f"{base}/series/{clean_rel}/",
         ]
+    elif eng == "iken_api":
+        clean_rel = re.sub(r"^(?:series|manga)/", "", rel_id, flags=re.I)
+        candidate_urls = [
+            f"{base}/series/{clean_rel}",
+            f"{base}/series/{clean_rel}/",
+            f"{base}/manga/{clean_rel}",
+        ]
     elif eng == "themesia":
         clean_rel = re.sub(r"^(?:series|manga)/", "", rel_id, flags=re.I)
         candidate_urls = [
@@ -1582,7 +2001,7 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
                         return None, tag
                     if r.status_code != 200 or not r.text:
                         continue
-                    pages = extract_chapter_page_urls(r.text, base, eng)
+                    pages = extract_iken_chapter_images(r.text, base, manga_id) if eng == "iken_api" else extract_chapter_page_urls(r.text, base, eng)
                     if len(pages) >= 2:
                         guard.record_success()
                         return {
@@ -1716,6 +2135,40 @@ def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
     now_ms = int(t0 * 1000)
     guard = get_source_guard(sid)
 
+    if eng == "iken_api":
+        api_host = iken_api_host_for(src)
+        q_qs = "page=1&perPage=25&orderBy=updatedAt&orderDirection=desc"
+        with guard.semaphore:
+            session = guard.acquire_session()
+            discard_session = False
+            last_diag = ""
+            try:
+                for api_url in (f"{api_host}/api/query?{q_qs}", f"{base}/api/query?{q_qs}"):
+                    try:
+                        guard.pace()
+                        r = session.get(api_url, headers=iken_api_headers(base), timeout=SOURCE_TIMEOUT_SEC)
+                        ms = int((time.time() - t0) * 1000)
+                        if r.status_code != 200 or not r.text:
+                            last_diag = f"HTTP {r.status_code} url={api_url}"
+                            if r.status_code in (403, 429, 503):
+                                discard_session = True
+                            continue
+                        payload = r.json()
+                        posts = payload.get("posts") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+                        parsed = parse_iken_posts(posts or [], base, sid, lang, now_ms)
+                        if parsed:
+                            guard.record_success()
+                            return sid, parsed, ms
+                        last_diag = f"HTTP 200 0_posts url={api_url}"
+                    except Exception as e:
+                        discard_session = True
+                        last_diag = f"ERR {type(e).__name__}: {str(e)[:120]}"
+            finally:
+                guard.release_session(session, discard=discard_session)
+        ms = int((time.time() - t0) * 1000)
+        print(f"[DIAG] {sid} ({ms}ms): {last_diag}")
+        return sid, [], ms
+
     if eng == "mangatik":
         candidate_urls = [f"{base}/latest", f"{base}/"]
     elif eng == "madara":
@@ -1775,6 +2228,33 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
     base = src["base"].rstrip("/")
     eng = src["engine"]
     now_ms = int(time.time() * 1000)
+
+    if eng == "iken_api":
+        api_host = iken_api_host_for(src)
+        q_qs = f"page={page_num}&perPage=24&orderBy=totalViews&orderDirection=desc"
+        with guard.semaphore:
+            session = guard.acquire_session()
+            discard_session = False
+            try:
+                for api_url in (f"{api_host}/api/query?{q_qs}", f"{base}/api/query?{q_qs}"):
+                    try:
+                        guard.pace()
+                        r = session.get(api_url, headers=iken_api_headers(base), timeout=SOURCE_TIMEOUT_SEC)
+                        if r.status_code != 200 or not r.text:
+                            if r.status_code in (403, 429, 503):
+                                discard_session = True
+                            continue
+                        payload = r.json()
+                        posts = payload.get("posts") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+                        items = parse_iken_posts(posts or [], base, sid, "ar", now_ms)
+                        if items:
+                            return sid, items
+                    except Exception:
+                        discard_session = True
+                        continue
+                return sid, []
+            finally:
+                guard.release_session(session, discard=discard_session)
 
     if eng == "madara":
         urls = [f"{base}/manga/page/{page_num}/?m_orderby=views", f"{base}/page/{page_num}/"]
@@ -2234,7 +2714,7 @@ def main():
 
     # لو حظر Cloudflare المصادر الأساسية (starz / linkmanga_en) على IP الخاص بـ GitHub،
     # نجعل سيرفر Hostinger يسحب أحدث تحديثاتها مباشرةً حتى لا ينقطع المصدر الأساسي
-    for pri_sid in ("starz", "linkmanga_en"):
+    for pri_sid in ("starz", "azorafly", "linkmanga_en"):
         if not results_by_source.get(pri_sid):
             try:
                 r_pri = server_request_with_retry(
