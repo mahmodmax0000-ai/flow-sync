@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from urllib.parse import unquote, urljoin
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
@@ -46,6 +46,7 @@ INGEST_BATCH_SIZE = int(os.environ.get("INGEST_BATCH_SIZE", "45"))
 HOSTINGER_FALLBACK_SOURCES = {"starz", "linkmanga_en", "lekmanga", "lionzmanga"}
 MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "12"))
 MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "12"))
+COVER_FIX_PROBE_LIMIT = int(os.environ.get("COVER_FIX_PROBE_LIMIT", "35"))
 
 # المصادر العربية الإضافية التي تُكيش منها فقط الأعمال غير الموجودة في starz
 STARZ_DEDUP_SOURCES = {
@@ -620,12 +621,178 @@ def is_valid_img_url(url: str | None) -> bool:
     return True
 
 
-def _pick_srcset_url(srcset: str) -> str:
-    for part in srcset.split(","):
+_COVER_PROBE_LOCK = threading.Lock()
+_COVER_PROBE_CACHE: dict[str, str] = {}
+_WP_THUMB_RE = re.compile(r"-(\d{2,4})x(\d{2,4})(\.(?:jpe?g|png|webp|avif))(?=$|[?#])", re.I)
+_CF_IMG_W_RE = re.compile(r"(/cdn-cgi/image/(?:[^/]*?,)?(?:w|width)=)(\d+)", re.I)
+
+
+def cover_quality_info(url: str | None) -> tuple[int, str | None]:
+    """ترجع (درجة الجودة 0..3، رابط النسخة الأصلية المقترحة للتحقق إن وُجدت)."""
+    u = (url or "").strip()
+    if not u or not is_valid_img_url(u):
+        return 0, None
+
+    parsed = urlparse(u)
+    path = parsed.path or ""
+    w = h = 0
+    candidate: str | None = None
+
+    m = _WP_THUMB_RE.search(path)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if w < 320 or h < 420:
+            stripped = _WP_THUMB_RE.sub(r"\3", u, count=1)
+            if stripped and stripped != u:
+                candidate = stripped
+
+    if parsed.query:
+        q_items = parse_qsl(parsed.query, keep_blank_values=True)
+        q_dict = dict(q_items)
+        for rk in ("resize", "fit"):
+            if rk in q_dict:
+                dm = re.search(r"(\d+)\D+(\d+)", q_dict[rk])
+                if dm:
+                    qw, qh = int(dm.group(1)), int(dm.group(2))
+                    if w == 0 or qw < w:
+                        w, h = qw, qh
+                    if (qw < 320 or qh < 420) and candidate is None:
+                        new_q = [(k, v) for k, v in q_items if k != rk]
+                        candidate = urlunparse(parsed._replace(query=urlencode(new_q)))
+        for wk in ("w", "width"):
+            if wk in q_dict and q_dict[wk].isdigit():
+                qw = int(q_dict[wk])
+                if qw > 0 and (w == 0 or qw < w):
+                    w = qw
+                if 0 < qw < 320 and candidate is None:
+                    if "/_next/image" in path.lower():
+                        new_q = [
+                            (k, "640" if k == wk else ("85" if k == "q" and v.isdigit() and int(v) < 85 else v))
+                            for k, v in q_items
+                        ]
+                        candidate = urlunparse(parsed._replace(query=urlencode(new_q)))
+                    else:
+                        new_q = [(k, v) for k, v in q_items if k not in (wk, "h", "height")]
+                        candidate = urlunparse(parsed._replace(query=urlencode(new_q)))
+
+    cm = _CF_IMG_W_RE.search(u)
+    if cm:
+        cw = int(cm.group(2))
+        if cw > 0 and (w == 0 or cw < w):
+            w = cw
+        if 0 < cw < 320 and candidate is None:
+            candidate = _CF_IMG_W_RE.sub(r"\g<1>600", u, count=1)
+
+    quality = 3
+    if (0 < w <= 165) or (0 < h <= 230):
+        quality = 1
+    elif (0 < w <= 275) or (0 < h <= 370):
+        quality = 2
+    return quality, candidate
+
+
+def cover_quality_score(url: str | None) -> int:
+    return cover_quality_info(url)[0]
+
+
+def normalize_safe_cover_url(url: str) -> str:
+    u = url.strip().replace(" ", "%20")
+    if u.lower().startswith("http://"):
+        u = "https://" + u[7:]
+    if "/_next/image" in u.lower() and "?" in u:
+        u = re.sub(
+            r"([?&]w=)(\d+)",
+            lambda m: m.group(1) + "640" if int(m.group(2)) < 640 else m.group(0),
+            u,
+            flags=re.I,
+        )
+        u = re.sub(
+            r"([?&]q=)(\d+)",
+            lambda m: m.group(1) + "85" if int(m.group(2)) < 85 else m.group(0),
+            u,
+            flags=re.I,
+        )
+    if re.match(r"^https://i[0-3]\.wp\.com/", u, re.I) and "?" in u:
+        parsed = urlparse(u)
+        q_items = parse_qsl(parsed.query, keep_blank_values=True)
+        q_dict = dict(q_items)
+        drop_keys: set[str] = set()
+        for rk in ("resize", "fit"):
+            if rk in q_dict:
+                dm = re.search(r"(\d+)\D+(\d+)", q_dict[rk])
+                if dm and (int(dm.group(1)) < 320 or int(dm.group(2)) < 420):
+                    drop_keys.add(rk)
+        if q_dict.get("w", "").isdigit() and int(q_dict["w"]) < 320:
+            drop_keys.update({"w", "h"})
+        if drop_keys:
+            new_q = [(k, v) for k, v in q_items if k not in drop_keys]
+            u = urlunparse(parsed._replace(query=urlencode(new_q)))
+    return u
+
+
+def probe_upgrade_cover_url(session, cover_url: str | None, referer: str) -> str | None:
+    """التحقق الفعلي عبر الجلسة النشطة (200/206) قبل استبدال غلاف مصغّر بالنسخة الأصلية عالية الدقة."""
+    if not cover_url:
+        return cover_url
+    quality, candidate = cover_quality_info(cover_url)
+    if quality >= 3 or not candidate or candidate == cover_url:
+        return cover_url
+
+    with _COVER_PROBE_LOCK:
+        if cover_url in _COVER_PROBE_CACHE:
+            return _COVER_PROBE_CACHE[cover_url]
+
+    upgraded = cover_url
+    try:
+        hdrs = browser_headers(referer)
+        hdrs["Range"] = "bytes=0-255"
+        hdrs["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+        r = session.get(candidate, headers=hdrs, timeout=4.0, allow_redirects=True)
+        ct = (r.headers.get("content-type") or "").lower()
+        body_head = (r.content[:64] if r.content else b"").lstrip().lower()
+        is_html = body_head.startswith((b"<!doctype", b"<html", b"<head"))
+        if r.status_code in (200, 206) and not is_html and ("text/html" not in ct and "application/json" not in ct):
+            upgraded = normalize_safe_cover_url(candidate)
+    except Exception:
+        pass
+
+    with _COVER_PROBE_LOCK:
+        _COVER_PROBE_CACHE[cover_url] = upgraded
+    return upgraded
+
+
+def _pick_srcset_url(srcset: str, base_url: str = "") -> tuple[str, int]:
+    """اختيار أعلى دقة متاحة داخل srcset (أكبر عرض w أو كثافة x) بدلاً من أول مصغّرة."""
+    best_url = ""
+    best_weight = -1
+    for idx, part in enumerate(srcset.split(",")):
         tokens = part.strip().split()
-        if tokens and tokens[0] and not tokens[0].lower().startswith("data:"):
-            return tokens[0].strip()
-    return ""
+        if not tokens:
+            continue
+        raw_u = tokens[0].strip()
+        if not raw_u or raw_u.lower().startswith("data:") or raw_u.lower().endswith(".svg"):
+            continue
+        full = normalize_safe_cover_url(urljoin(base_url + "/", raw_u)) if base_url else raw_u
+        if base_url and not is_valid_img_url(full):
+            continue
+
+        weight = idx
+        if len(tokens) >= 2:
+            desc = tokens[1].lower()
+            if desc.endswith("w") and desc[:-1].isdigit():
+                weight = int(desc[:-1])
+            elif desc.endswith("x"):
+                try:
+                    weight = int(float(desc[:-1]) * 1000)
+                except ValueError:
+                    pass
+
+        q_score = cover_quality_score(full)
+        rank = (q_score * 100000) + weight
+        if rank > best_weight:
+            best_weight = rank
+            best_url = full
+    return best_url, best_weight
 
 
 def extract_img(base_url: str, card) -> str | None:
@@ -640,17 +807,31 @@ def extract_img(base_url: str, card) -> str | None:
         imgs = primary + [x for x in rest if id(x) not in seen_ids]
 
     for img in imgs:
-        for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "data-litespeed-src", "data-srcset", "srcset", "src"):
+        best_url = ""
+        best_rank = -1
+        for attr_idx, attr in enumerate(("data-srcset", "srcset", "data-original", "data-src", "data-lazy-src", "data-cfsrc", "data-litespeed-src", "src")):
             val = (img.get(attr) or "").strip()
             if not val:
                 continue
             if attr in ("srcset", "data-srcset"):
-                val = _pick_srcset_url(val)
-            if not val or val.lower().startswith("data:") or val.lower().endswith(".svg"):
-                continue
-            full = urljoin(base_url + "/", val.replace(" ", "%20"))
-            if is_valid_img_url(full):
-                return full
+                cand, w_rank = _pick_srcset_url(val, base_url)
+                if not cand:
+                    continue
+                rank = w_rank + 50
+            else:
+                if val.lower().startswith("data:") or val.lower().endswith(".svg"):
+                    continue
+                cand = normalize_safe_cover_url(urljoin(base_url + "/", val))
+                if not is_valid_img_url(cand):
+                    continue
+                rank = (cover_quality_score(cand) * 100000) + (20 - attr_idx)
+
+            if rank > best_rank:
+                best_rank = rank
+                best_url = cand
+
+        if best_url:
+            return best_url
     return None
 
 
@@ -1022,14 +1203,19 @@ def extract_detail_metadata(
     title = raw_title
 
     cover_box = soup.select_one(".summary_image, .thumbook .thumb, .manga-cover, .seriestucontl .thumb")
-    cover = extract_img(base_url, cover_box)
-    if not cover:
-        og = soup.select_one("meta[property='og:image'][content]")
-        if og and og.get("content"):
-            og_url = urljoin(base_url + "/", og["content"].strip().replace(" ", "%20"))
-            if is_valid_img_url(og_url):
-                cover = og_url
-    cover = cover or fallback_cover
+    cover_candidates: list[str] = []
+    box_cover = extract_img(base_url, cover_box)
+    if box_cover:
+        cover_candidates.append(box_cover)
+    og = soup.select_one("meta[property='og:image'][content]")
+    if og and og.get("content"):
+        og_url = normalize_safe_cover_url(urljoin(base_url + "/", og["content"].strip()))
+        if is_valid_img_url(og_url):
+            cover_candidates.append(og_url)
+    if fallback_cover and is_valid_img_url(fallback_cover):
+        cover_candidates.append(normalize_safe_cover_url(fallback_cover))
+
+    cover = max(cover_candidates, key=cover_quality_score) if cover_candidates else fallback_cover
 
     desc_el = soup.select_one(
         ".summary__content, .description-summary, .entry-content[itemprop='description'], .manga-description, .sinopsis"
@@ -1268,6 +1454,8 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
             title, cover, desc, status, genres = extract_detail_metadata(
                 soup, base, str(item.get("title") or manga_id), item.get("cover"), manga_id
             )
+            if cover and cover_quality_score(cover) < 3:
+                cover = probe_upgrade_cover_url(session, cover, final_manga_url)
             if is_cf_blocked("", title):
                 guard.record_block("cf_title")
                 return sid, None, "cf_title"
@@ -1860,6 +2048,11 @@ def build_merged_feed(
                 "updated_at_ms": sup.get("updated_at_ms", 0),
             })
 
+            # ترقية الغلاف داخل merged_feed إذا كان غلاف المصدر الداعم أعلى دقة من غلاف المصدر الأساسي
+            if sup.get("cover") and cover_quality_score(sup.get("cover")) > cover_quality_score(base_it.get("cover")):
+                base_it["cover"] = sup["cover"]
+                base_it["cover_source_id"] = sid
+
             base_ch_num = parse_ch_float(base_it.get("latest_chapter"))
             existing_ch_nums = {
                 parse_ch_float(c.get("chapter"))
@@ -1915,6 +2108,32 @@ def post_ingest_batches(
             print(f"[{tag} {batch_num}/{total_batches}] ERR: {type(e).__name__}")
         if batch_num < total_batches:
             time.sleep(2.0)
+
+
+def run_server_cover_upgrade(poster, api_key: str, probe_limit: int = COVER_FIX_PROBE_LIMIT) -> None:
+    """ترقية الأغلفة الرديئة تلقائياً في الصفحة الرئيسية على السيرفر بالتحقق الفعلي دون تكسير أي صورة."""
+    try:
+        r = server_request_with_retry(
+            poster,
+            "GET",
+            API_ENDPOINT,
+            api_key,
+            params={"action": "fix_covers", "probe": "1", "limit": str(max(0, probe_limit))},
+            timeout=30,
+            max_attempts=2,
+        )
+        if r is not None and r.status_code == 200:
+            st = (r.json() or {}).get("stats") or {}
+            print(
+                f"[FIX_COVERS] updated={st.get('updated_total', 0)} "
+                f"cross={st.get('upgraded_by_cross_source', 0)} "
+                f"probe={st.get('upgraded_by_probe', 0)}/{st.get('probed_count', 0)} "
+                f"rem_low={st.get('remaining_low_res', 0)}"
+            )
+        else:
+            print(f"[FIX_COVERS] HTTP {r.status_code if r is not None else 0}")
+    except Exception as e:
+        print(f"[FIX_COVERS] ERR: {type(e).__name__}")
 
 
 def warm_home_feeds(poster, api_key: str, force_refresh: bool = True) -> None:
@@ -2333,7 +2552,10 @@ def main():
     if bg_entries:
         post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=INGEST_BATCH_SIZE, tag="BG_INGEST")
 
-    # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة
+    # 6.5. ترقية الأغلفة الرديئة تلقائياً في الصفحة الرئيسية (عربي وإنجليزي) بالتحقق الفعلي
+    run_server_cover_upgrade(poster, API_KEY, probe_limit=COVER_FIX_PROBE_LIMIT)
+
+    # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة وترقية الأغلفة
     warm_home_feeds(poster, API_KEY, force_refresh=False)
 
 
