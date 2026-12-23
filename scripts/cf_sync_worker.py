@@ -4,6 +4,7 @@ import os
 import queue
 import random
 import re
+import struct
 import threading
 import time
 from collections import defaultdict
@@ -48,6 +49,9 @@ HOSTINGER_FALLBACK_SOURCES = {"starz", "azorafly", "linkmanga_en", "lekmanga", "
 MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "12"))
 MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "12"))
 COVER_FIX_PROBE_LIMIT = int(os.environ.get("COVER_FIX_PROBE_LIMIT", "35"))
+SYNC_CONTENT_WITHOUT_COVERS = os.environ.get("SYNC_CONTENT_WITHOUT_COVERS", "1").strip().lower() not in ("0", "false", "no")
+COVER_SYNC_BATCH_LIMIT = int(os.environ.get("COVER_SYNC_BATCH_LIMIT", "25"))
+COVER_MIN_HD_WIDTH = int(os.environ.get("COVER_MIN_HD_WIDTH", "420"))
 
 # المصادر العربية الإضافية التي تُكيش منها فقط الأعمال غير الموجودة في starz
 STARZ_DEDUP_SOURCES = {
@@ -938,7 +942,7 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
             "id": slug,
             "title": title,
             "title_key": normalize_title_key(title),
-            "cover": extract_img(base_url, card),
+            "cover": None if SYNC_CONTENT_WITHOUT_COVERS else extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": latest_ch,
             "updated_at_ms": best_ts,
@@ -1056,7 +1060,7 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             "id": slug,
             "title": title,
             "title_key": normalize_title_key(title),
-            "cover": extract_img(base_url, card),
+            "cover": None if SYNC_CONTENT_WITHOUT_COVERS else extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": latest_ch,
             "updated_at_ms": best_ts,
@@ -1130,7 +1134,7 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             "id": slug,
             "title": title,
             "title_key": normalize_title_key(title),
-            "cover": extract_img(base_url, card),
+            "cover": None if SYNC_CONTENT_WITHOUT_COVERS else extract_img(base_url, card),
             "source_id": source_id,
             "latest_chapter": chapters[0]["chapter"] if chapters else "",
             "updated_at_ms": card_ts,
@@ -1288,7 +1292,7 @@ def parse_iken_posts(
         if is_cf_blocked("", title):
             continue
 
-        raw_cov = str(post.get("featuredImage") or post.get("cover") or post.get("thumbnail") or "").strip()
+        raw_cov = "" if SYNC_CONTENT_WITHOUT_COVERS else str(post.get("featuredImage") or post.get("cover") or post.get("thumbnail") or "").strip()
         cover = normalize_safe_cover_url(urljoin(base_url + "/", raw_cov)) if raw_cov else None
         if cover and not is_valid_img_url(cover):
             cover = None
@@ -1505,7 +1509,7 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                 return sid, None, last_reason if last_reason.startswith("cf_") else "no_chapters"
 
             title = str(post_obj.get("postTitle") or post_obj.get("title") or item.get("title") or title_from_slug(manga_id)).strip()
-            raw_cov = str(post_obj.get("featuredImage") or post_obj.get("cover") or item.get("cover") or "").strip()
+            raw_cov = "" if SYNC_CONTENT_WITHOUT_COVERS else str(post_obj.get("featuredImage") or post_obj.get("cover") or item.get("cover") or "").strip()
             cover = normalize_safe_cover_url(urljoin(base + "/", raw_cov)) if raw_cov else None
             if cover and not is_valid_img_url(cover):
                 cover = None
@@ -1612,20 +1616,23 @@ def extract_detail_metadata(
         raw_title = fallback_title if not is_badge_title(fallback_title) else title_from_slug(slug)
     title = raw_title
 
-    cover_box = soup.select_one(".summary_image, .thumbook .thumb, .manga-cover, .seriestucontl .thumb")
-    cover_candidates: list[str] = []
-    box_cover = extract_img(base_url, cover_box)
-    if box_cover:
-        cover_candidates.append(box_cover)
-    og = soup.select_one("meta[property='og:image'][content]")
-    if og and og.get("content"):
-        og_url = normalize_safe_cover_url(urljoin(base_url + "/", og["content"].strip()))
-        if is_valid_img_url(og_url):
-            cover_candidates.append(og_url)
-    if fallback_cover and is_valid_img_url(fallback_cover):
-        cover_candidates.append(normalize_safe_cover_url(fallback_cover))
+    if SYNC_CONTENT_WITHOUT_COVERS:
+        cover = None
+    else:
+        cover_box = soup.select_one(".summary_image, .thumbook .thumb, .manga-cover, .seriestucontl .thumb")
+        cover_candidates: list[str] = []
+        box_cover = extract_img(base_url, cover_box)
+        if box_cover:
+            cover_candidates.append(box_cover)
+        og = soup.select_one("meta[property='og:image'][content]")
+        if og and og.get("content"):
+            og_url = normalize_safe_cover_url(urljoin(base_url + "/", og["content"].strip()))
+            if is_valid_img_url(og_url):
+                cover_candidates.append(og_url)
+        if fallback_cover and is_valid_img_url(fallback_cover):
+            cover_candidates.append(normalize_safe_cover_url(fallback_cover))
 
-    cover = max(cover_candidates, key=cover_quality_score) if cover_candidates else fallback_cover
+        cover = max(cover_candidates, key=cover_quality_score) if cover_candidates else fallback_cover
 
     desc_el = soup.select_one(
         ".summary__content, .description-summary, .entry-content[itemprop='description'], .manga-description, .sinopsis"
@@ -2616,6 +2623,315 @@ def run_server_cover_upgrade(poster, api_key: str, probe_limit: int = COVER_FIX_
         print(f"[FIX_COVERS] ERR: {type(e).__name__}")
 
 
+
+
+# =============================================================================
+# DEDICATED HD COVER SYNC ENGINE (مفصول عن سحب الفصول — حسب cover_priority والـ WxH الحقيقي)
+# =============================================================================
+
+def get_image_dimensions_from_bytes(data: bytes) -> tuple[int, int, str]:
+    """قراءة الأبعاد الحقيقية بالبكسل (Width, Height) لـ PNG / JPEG / WebP / GIF بدون مكتبات خارجية."""
+    if not data or len(data) < 16:
+        return 0, 0, "unknown"
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return w, h, "PNG"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return w, h, "GIF"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return w, h, "WEBP"
+        if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return w, h, "WEBP"
+        if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            b0, b1, b2, b3 = data[21:25]
+            w = 1 + (((b1 & 0x3F) << 8) | b0)
+            h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            return w, h, "WEBP"
+        return 0, 0, "WEBP"
+    if data[:2] == b"\xff\xd8":
+        idx, size = 2, len(data)
+        while idx < size - 1:
+            if data[idx] != 0xFF:
+                idx += 1
+                continue
+            while idx < size and data[idx] == 0xFF:
+                idx += 1
+            if idx >= size:
+                break
+            marker = data[idx]
+            idx += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if idx + 2 > size:
+                break
+            seg_len = struct.unpack(">H", data[idx:idx + 2])[0]
+            if seg_len < 2 or idx + seg_len > size:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if idx + 7 <= size:
+                    h, w = struct.unpack(">HH", data[idx + 3:idx + 7])
+                    return w, h, "JPEG"
+            idx += seg_len
+    return 0, 0, "unknown"
+
+
+def verify_cover_url_dimensions(sess, url: str, referer: str = "") -> tuple[str, int, int]:
+    """فحص فعلي لرابط الغلاف (مع تجربة النسخة الأصلية بدون أبعاد WP أولاً) وإرجاع (الرابط، العرض، الارتفاع)."""
+    u = normalize_safe_cover_url(url)
+    if not u or not is_valid_img_url(u):
+        return "", 0, 0
+
+    candidates = []
+    if _WP_THUMB_RE.search(u):
+        stripped = _WP_THUMB_RE.sub(r"\3", u, count=1)
+        if stripped and stripped != u:
+            candidates.append(stripped)
+    candidates.append(u)
+
+    hdrs = {
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Range": "bytes=0-65535",
+    }
+    if referer:
+        hdrs["Referer"] = referer
+
+    for cand in candidates:
+        try:
+            r = sess.get(cand, headers=hdrs, timeout=7.0, allow_redirects=True)
+            ct = (r.headers.get("content-type") or "").lower()
+            if r.status_code not in (200, 206) or "text/html" in ct or "application/json" in ct:
+                continue
+            raw = r.content or b""
+            w, h, _ = get_image_dimensions_from_bytes(raw)
+            if w <= 0 and r.status_code == 206:
+                hdrs_full = {k: v for k, v in hdrs.items() if k != "Range"}
+                r2 = sess.get(cand, headers=hdrs_full, timeout=9.0, allow_redirects=True)
+                if r2.status_code == 200 and r2.content:
+                    w, h, _ = get_image_dimensions_from_bytes(r2.content)
+            if w > 0 and h > 0:
+                return cand, w, h
+        except Exception:
+            continue
+    return "", 0, 0
+
+
+def _cover_work_matches(target_keys: set[str], cand_title: str, cand_slug: str) -> bool:
+    c_keys = {compact_work_key(cand_title), compact_work_key(cand_slug)}
+    c_keys.discard("")
+    if not c_keys or not target_keys:
+        return False
+    if target_keys & c_keys:
+        return True
+    for tk in target_keys:
+        if len(tk) < 5:
+            continue
+        for ck in c_keys:
+            if len(ck) < 5:
+                continue
+            if tk in ck or ck in tk:
+                ratio = min(len(tk), len(ck)) / max(1, max(len(tk), len(ck)))
+                if ratio >= 0.78:
+                    return True
+    return False
+
+
+def _build_cover_search_queries(title: str, slug: str) -> list[str]:
+    queries: list[str] = []
+    clean_slug = re.sub(r"-[0-9a-f]{6,10}$", "", (slug or "").strip(), flags=re.I)
+    slug_words = re.sub(r"[-_]+", " ", unquote(clean_slug)).strip()
+    slug_words = re.sub(r"\s+", " ", slug_words)
+    if slug_words and len(slug_words) >= 3:
+        queries.append(" ".join(slug_words.split()[:6]))
+    t_clean = re.sub(r"\s+", " ", (title or "").strip())
+    if t_clean and len(t_clean) >= 3:
+        q_t = " ".join(t_clean.split()[:6])
+        if q_t.lower() not in {x.lower() for x in queries}:
+            queries.append(q_t)
+    return queries
+
+
+def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATCH_LIMIT) -> None:
+    """
+    فقرة مستقلة تماماً لسحب وتحديث الأغلفة فقط حسب الترتيب الصارم cover_priority من السيرفر.
+    تستبدل الغلاف القديم بالجديد فور التحقق من أبعاده الحقيقية بالبكسل، ولا تمسح أي غلاف قديم إن لم تجد بديلاً.
+    """
+    if batch_limit <= 0:
+        return
+
+    try:
+        r = server_request_with_retry(
+            poster,
+            "GET",
+            API_ENDPOINT,
+            api_key,
+            params={"action": "covers_pending", "limit": str(batch_limit)},
+            timeout=30,
+            max_attempts=3,
+        )
+        if r is None or r.status_code != 200:
+            print(f"[COVER_SYNC] covers_pending HTTP {r.status_code if r is not None else 0}")
+            return
+        payload = r.json() or {}
+    except Exception as e:
+        print(f"[COVER_SYNC] covers_pending ERR: {type(e).__name__}")
+        return
+
+    items = payload.get("items") or []
+    cover_priority = [str(s).strip().lower() for s in (payload.get("cover_priority") or []) if str(s).strip()]
+    headers_map = payload.get("image_headers") if isinstance(payload.get("image_headers"), dict) else {}
+    total_pending = int(payload.get("total_pending") or 0)
+
+    if not items or not cover_priority:
+        print(f"[COVER_SYNC] No pending covers (ready={payload.get('total_ready', 0)}, pending={total_pending})")
+        return
+
+    print(f"[COVER_SYNC] Processing {len(items)}/{total_pending} pending covers using priority: {', '.join(cover_priority[:6])}...")
+    prio_rank = {sid: idx for idx, sid in enumerate(cover_priority)}
+    top_search_sources = cover_priority[:8]
+    img_sess = requests.Session(impersonate="chrome")
+    upsert_entries: list[dict] = []
+
+    for it in items:
+        wk = str(it.get("work_key") or "").strip()
+        title = str(it.get("title") or "").strip()
+        slug = str(it.get("slug") or "").strip()
+        cur_cov = str(it.get("current_cover") or "").strip()
+        cur_sid = str(it.get("current_cover_source") or "").strip().lower()
+        known_matches = it.get("known_matches") if isinstance(it.get("known_matches"), list) else []
+        if not wk:
+            continue
+
+        target_keys = {compact_work_key(title), compact_work_key(slug), wk}
+        target_keys.discard("")
+
+        known_by_src = {
+            str(km.get("source_id") or "").strip().lower(): km
+            for km in known_matches
+            if isinstance(km, dict) and km.get("source_id") and km.get("cover")
+        }
+
+        best_found: dict | None = None  # {"cover_url", "cover_source_id", "width", "height", "rank"}
+
+        # أ) فحص المطابقات المعروفة مسبقاً في catalog_index بالترتيب الصارم لـ cover_priority
+        for sid in cover_priority:
+            km = known_by_src.get(sid)
+            if not km:
+                continue
+            ref = str((headers_map.get(sid) or {}).get("Referer") or "")
+            ver_url, w, h = verify_cover_url_dimensions(img_sess, str(km.get("cover") or ""), ref)
+            if not ver_url or w <= 0:
+                continue
+            rank = prio_rank.get(sid, 999)
+            cand_obj = {"cover_url": ver_url, "cover_source_id": sid, "width": w, "height": h, "rank": rank}
+            if best_found is None or (w >= COVER_MIN_HD_WIDTH and best_found["width"] < COVER_MIN_HD_WIDTH) or (
+                (w >= COVER_MIN_HD_WIDTH) == (best_found["width"] >= COVER_MIN_HD_WIDTH) and rank < best_found["rank"]
+            ):
+                best_found = cand_obj
+            # إذا وجدنا غلافاً HD (>=420px) ضمن أعلى 6 مصادر أولوية، نتوقف فوراً
+            if w >= COVER_MIN_HD_WIDTH and rank <= 5:
+                break
+
+        # ب) إذا لم نصل بعد لغلاف HD ضمن أعلى المصادر، نبحث حياً بالتسلسل في أعلى المصادر غير الموجودة في known_by_src
+        if best_found is None or best_found["width"] < COVER_MIN_HD_WIDTH or best_found["rank"] > 5:
+            queries = _build_cover_search_queries(title, slug)
+            q_main = queries[0] if queries else ""
+            searched_here = 0
+            if q_main:
+                for sid in top_search_sources:
+                    if sid in known_by_src:
+                        continue
+                    if best_found is not None and best_found["width"] >= COVER_MIN_HD_WIDTH and prio_rank.get(sid, 999) >= best_found["rank"]:
+                        break
+                    if searched_here >= 4:
+                        break
+                    searched_here += 1
+                    try:
+                        sr = server_request_with_retry(
+                            poster,
+                            "GET",
+                            API_ENDPOINT,
+                            api_key,
+                            params={"action": "search", "source": sid, "q": q_main, "page": "1"},
+                            timeout=14,
+                            max_attempts=1,
+                        )
+                        if sr is None or sr.status_code != 200:
+                            continue
+                        s_items = (sr.json() or {}).get("items") or []
+                        for s_it in s_items:
+                            if not isinstance(s_it, dict) or not s_it.get("cover"):
+                                continue
+                            if not _cover_work_matches(target_keys, str(s_it.get("title") or ""), str(s_it.get("id") or "")):
+                                continue
+                            ref = str((headers_map.get(sid) or {}).get("Referer") or "")
+                            ver_url, w, h = verify_cover_url_dimensions(img_sess, str(s_it.get("cover") or ""), ref)
+                            if ver_url and w >= COVER_MIN_HD_WIDTH:
+                                rank = prio_rank.get(sid, 999)
+                                if best_found is None or best_found["width"] < COVER_MIN_HD_WIDTH or rank < best_found["rank"]:
+                                    best_found = {"cover_url": ver_url, "cover_source_id": sid, "width": w, "height": h, "rank": rank}
+                                break
+                        if best_found is not None and best_found["width"] >= COVER_MIN_HD_WIDTH and best_found["rank"] <= 5:
+                            break
+                    except Exception:
+                        continue
+
+        if best_found is not None and best_found["cover_url"]:
+            upsert_entries.append({
+                "work_key": wk,
+                "title": title,
+                "slug": slug,
+                "cover_url": best_found["cover_url"],
+                "cover_source_id": best_found["cover_source_id"],
+                "width": best_found["width"],
+                "height": best_found["height"],
+                "keep_existing": False,
+            })
+        else:
+            # لم نجد بديلاً — نبقي الغلاف القديم كما هو بدون مسحه أبداً
+            upsert_entries.append({
+                "work_key": wk,
+                "title": title,
+                "slug": slug,
+                "cover_url": cur_cov,
+                "cover_source_id": cur_sid,
+                "keep_existing": True,
+            })
+
+    try:
+        img_sess.close()
+    except Exception:
+        pass
+
+    if upsert_entries:
+        try:
+            up = server_request_with_retry(
+                poster,
+                "POST",
+                f"{API_ENDPOINT}?action=upsert_covers",
+                api_key,
+                json_body={"entries": upsert_entries},
+                timeout=35,
+                max_attempts=3,
+            )
+            if up is not None and up.status_code == 200:
+                j = up.json() or {}
+                print(
+                    f"[COVER_SYNC] replaced={j.get('replaced', 0)} | kept={j.get('kept_existing', 0)} | "
+                    f"timeline_updated={j.get('timeline_updated', 0)} | remaining_pending={j.get('remaining_pending', 0)}"
+                )
+            else:
+                print(f"[COVER_SYNC] upsert_covers HTTP {up.status_code if up is not None else 0}")
+        except Exception as e:
+            print(f"[COVER_SYNC] upsert_covers ERR: {type(e).__name__}")
+
+
 def warm_home_feeds(poster, api_key: str, force_refresh: bool = True) -> None:
     for lang in ("ar", "en"):
         try:
@@ -3032,8 +3348,8 @@ def main():
     if bg_entries:
         post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=INGEST_BATCH_SIZE, tag="BG_INGEST")
 
-    # 6.5. ترقية الأغلفة الرديئة تلقائياً في الصفحة الرئيسية (عربي وإنجليزي) بالتحقق الفعلي
-    run_server_cover_upgrade(poster, API_KEY, probe_limit=COVER_FIX_PROBE_LIMIT)
+    # 6.5. فقرة مستقلة لسحب وتحديث الأغلفة فقط حسب cover_priority والتحقق بالبكسل (استبدال بدون مسح القديم)
+    sync_pending_covers(poster, API_KEY, batch_limit=COVER_SYNC_BATCH_LIMIT)
 
     # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة وترقية الأغلفة
     warm_home_feeds(poster, API_KEY, force_refresh=False)
