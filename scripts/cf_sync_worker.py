@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import io
 import json
 import os
 import queue
@@ -2682,11 +2684,36 @@ def get_image_dimensions_from_bytes(data: bytes) -> tuple[int, int, str]:
     return 0, 0, "unknown"
 
 
-def verify_cover_url_dimensions(sess, url: str, referer: str = "") -> tuple[str, int, int]:
-    """فحص فعلي لرابط الغلاف (مع تجربة النسخة الأصلية بدون أبعاد WP أولاً) وإرجاع (الرابط، العرض، الارتفاع)."""
+def _encode_cover_payload_b64(raw_bytes: bytes, max_upload_bytes: int = 1_200_000) -> str:
+    """ضغط الصورة محلياً إلى WebP (600px) إذا توفرت Pillow، أو إرسالها مباشرة إذا كانت <= 1.2MB ليضغطها السيرفر."""
+    if not raw_bytes or len(raw_bytes) < 256:
+        return ""
+    try:
+        from PIL import Image as _PILImage  # optional
+        with _PILImage.open(io.BytesIO(raw_bytes)) as im:
+            if im.mode not in ("RGB", "RGBA"):
+                im = im.convert("RGB")
+            w, h = im.size
+            if w > 600:
+                nh = max(1, int(round(h * (600.0 / w))))
+                im = im.resize((600, nh), _PILImage.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="WEBP", quality=82, method=4)
+            webp_bytes = buf.getvalue()
+            if 256 <= len(webp_bytes) <= max_upload_bytes:
+                return base64.b64encode(webp_bytes).decode("ascii")
+    except Exception:
+        pass
+    if len(raw_bytes) <= max_upload_bytes:
+        return base64.b64encode(raw_bytes).decode("ascii")
+    return ""
+
+
+def verify_cover_url_dimensions(sess, url: str, referer: str = "") -> tuple[str, int, int, str]:
+    """فحص فعلي لرابط الغلاف (مع تجربة الأصل بدون أبعاد WP) وإرجاع (الرابط، العرض، الارتفاع، image_b64)."""
     u = normalize_safe_cover_url(url)
     if not u or not is_valid_img_url(u):
-        return "", 0, 0
+        return "", 0, 0, ""
 
     candidates = []
     if _WP_THUMB_RE.search(u):
@@ -2697,29 +2724,26 @@ def verify_cover_url_dimensions(sess, url: str, referer: str = "") -> tuple[str,
 
     hdrs = {
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "Range": "bytes=0-65535",
     }
     if referer:
         hdrs["Referer"] = referer
 
     for cand in candidates:
         try:
-            r = sess.get(cand, headers=hdrs, timeout=7.0, allow_redirects=True)
+            r = sess.get(cand, headers=hdrs, timeout=10.0, allow_redirects=True)
             ct = (r.headers.get("content-type") or "").lower()
-            if r.status_code not in (200, 206) or "text/html" in ct or "application/json" in ct:
+            if r.status_code != 200 or "text/html" in ct or "application/json" in ct:
                 continue
             raw = r.content or b""
+            if len(raw) < 256 or len(raw) > 10_000_000:
+                continue
             w, h, _ = get_image_dimensions_from_bytes(raw)
-            if w <= 0 and r.status_code == 206:
-                hdrs_full = {k: v for k, v in hdrs.items() if k != "Range"}
-                r2 = sess.get(cand, headers=hdrs_full, timeout=9.0, allow_redirects=True)
-                if r2.status_code == 200 and r2.content:
-                    w, h, _ = get_image_dimensions_from_bytes(r2.content)
             if w > 0 and h > 0:
-                return cand, w, h
+                b64 = _encode_cover_payload_b64(raw)
+                return cand, w, h, b64
         except Exception:
             continue
-    return "", 0, 0
+    return "", 0, 0, ""
 
 
 def _cover_work_matches(target_keys: set[str], cand_title: str, cand_slug: str) -> bool:
@@ -2825,11 +2849,11 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
             if not km:
                 continue
             ref = str((headers_map.get(sid) or {}).get("Referer") or "")
-            ver_url, w, h = verify_cover_url_dimensions(img_sess, str(km.get("cover") or ""), ref)
+            ver_url, w, h, img_b64 = verify_cover_url_dimensions(img_sess, str(km.get("cover") or ""), ref)
             if not ver_url or w <= 0:
                 continue
             rank = prio_rank.get(sid, 999)
-            cand_obj = {"cover_url": ver_url, "cover_source_id": sid, "width": w, "height": h, "rank": rank}
+            cand_obj = {"cover_url": ver_url, "cover_source_id": sid, "width": w, "height": h, "rank": rank, "image_b64": img_b64}
             if best_found is None or (w >= COVER_MIN_HD_WIDTH and best_found["width"] < COVER_MIN_HD_WIDTH) or (
                 (w >= COVER_MIN_HD_WIDTH) == (best_found["width"] >= COVER_MIN_HD_WIDTH) and rank < best_found["rank"]
             ):
@@ -2871,11 +2895,11 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
                             if not _cover_work_matches(target_keys, str(s_it.get("title") or ""), str(s_it.get("id") or "")):
                                 continue
                             ref = str((headers_map.get(sid) or {}).get("Referer") or "")
-                            ver_url, w, h = verify_cover_url_dimensions(img_sess, str(s_it.get("cover") or ""), ref)
+                            ver_url, w, h, img_b64 = verify_cover_url_dimensions(img_sess, str(s_it.get("cover") or ""), ref)
                             if ver_url and w >= COVER_MIN_HD_WIDTH:
                                 rank = prio_rank.get(sid, 999)
                                 if best_found is None or best_found["width"] < COVER_MIN_HD_WIDTH or rank < best_found["rank"]:
-                                    best_found = {"cover_url": ver_url, "cover_source_id": sid, "width": w, "height": h, "rank": rank}
+                                    best_found = {"cover_url": ver_url, "cover_source_id": sid, "width": w, "height": h, "rank": rank, "image_b64": img_b64}
                                 break
                         if best_found is not None and best_found["width"] >= COVER_MIN_HD_WIDTH and best_found["rank"] <= 5:
                             break
@@ -2883,7 +2907,7 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
                         continue
 
         if best_found is not None and best_found["cover_url"]:
-            upsert_entries.append({
+            entry_obj = {
                 "work_key": wk,
                 "title": title,
                 "slug": slug,
@@ -2892,7 +2916,10 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
                 "width": best_found["width"],
                 "height": best_found["height"],
                 "keep_existing": False,
-            })
+            }
+            if best_found.get("image_b64"):
+                entry_obj["image_b64"] = best_found["image_b64"]
+            upsert_entries.append(entry_obj)
         else:
             # لم نجد بديلاً — نبقي الغلاف القديم كما هو بدون مسحه أبداً
             upsert_entries.append({
@@ -2910,26 +2937,30 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
         pass
 
     if upsert_entries:
-        try:
-            up = server_request_with_retry(
-                poster,
-                "POST",
-                f"{API_ENDPOINT}?action=upsert_covers",
-                api_key,
-                json_body={"entries": upsert_entries},
-                timeout=35,
-                max_attempts=3,
-            )
-            if up is not None and up.status_code == 200:
-                j = up.json() or {}
-                print(
-                    f"[COVER_SYNC] replaced={j.get('replaced', 0)} | kept={j.get('kept_existing', 0)} | "
-                    f"timeline_updated={j.get('timeline_updated', 0)} | remaining_pending={j.get('remaining_pending', 0)}"
+        chunk_size = 8
+        for idx_c in range(0, len(upsert_entries), chunk_size):
+            chunk = upsert_entries[idx_c : idx_c + chunk_size]
+            try:
+                up = server_request_with_retry(
+                    poster,
+                    "POST",
+                    f"{API_ENDPOINT}?action=upsert_covers",
+                    api_key,
+                    json_body={"entries": chunk},
+                    timeout=45,
+                    max_attempts=3,
                 )
-            else:
-                print(f"[COVER_SYNC] upsert_covers HTTP {up.status_code if up is not None else 0}")
-        except Exception as e:
-            print(f"[COVER_SYNC] upsert_covers ERR: {type(e).__name__}")
+                if up is not None and up.status_code == 200:
+                    j = up.json() or {}
+                    print(
+                        f"[COVER_SYNC] replaced={j.get('replaced', 0)} | webp_saved={j.get('localized_webp', 0)} | "
+                        f"kept={j.get('kept_existing', 0)} | local_total={j.get('local_webp_count', 0)} "
+                        f"({j.get('local_webp_mb', 0)}MB) | pending={j.get('remaining_pending', 0)}"
+                    )
+                else:
+                    print(f"[COVER_SYNC] upsert_covers HTTP {up.status_code if up is not None else 0}")
+            except Exception as e:
+                print(f"[COVER_SYNC] upsert_covers ERR: {type(e).__name__}")
 
 
 def warm_home_feeds(poster, api_key: str, force_refresh: bool = True) -> None:
