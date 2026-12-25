@@ -54,6 +54,8 @@ COVER_FIX_PROBE_LIMIT = int(os.environ.get("COVER_FIX_PROBE_LIMIT", "35"))
 SYNC_CONTENT_WITHOUT_COVERS = os.environ.get("SYNC_CONTENT_WITHOUT_COVERS", "1").strip().lower() not in ("0", "false", "no")
 COVER_SYNC_BATCH_LIMIT = int(os.environ.get("COVER_SYNC_BATCH_LIMIT", "25"))
 COVER_MIN_HD_WIDTH = int(os.environ.get("COVER_MIN_HD_WIDTH", "420"))
+TRANSLATE_DESCRIPTIONS_AR = os.environ.get("TRANSLATE_DESCRIPTIONS_AR", "1").strip().lower() not in ("0", "false", "no")
+TRANSLATE_SYNC_BATCH_LIMIT = int(os.environ.get("TRANSLATE_SYNC_BATCH_LIMIT", "20"))
 
 # المصادر العربية الإضافية التي تُكيش منها فقط الأعمال غير الموجودة في starz
 STARZ_DEDUP_SOURCES = {
@@ -382,6 +384,102 @@ def compact_work_key(text: str) -> str:
     s = re.sub(r"[^a-z0-9\u0621-\u064A]+", "", s)
     return s
 
+
+
+_TRANS_AR_LOCK = threading.Lock()
+_TRANS_AR_CACHE: dict[str, str] = {}
+
+
+def needs_arabic_translation(text: str | None) -> bool:
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    if len(t) < 12:
+        return False
+    ar_cnt = len(re.findall(r"[\u0600-\u06FF]", t))
+    lat_cnt = len(re.findall(r"[A-Za-z]", t))
+    if lat_cnt < 10:
+        return False
+    return (ar_cnt / max(1, ar_cnt + lat_cnt)) < 0.20
+
+
+def _split_translation_chunks(text: str, max_chars: int = 900) -> list[str]:
+    if len(text) <= max_chars:
+        return [text]
+    sentences = re.split(r"(?<=[\.\!\?])\s+", text)
+    chunks: list[str] = []
+    cur = ""
+    for s in sentences:
+        if cur and (len(cur) + len(s) + 1) > max_chars:
+            chunks.append(cur)
+            cur = s
+        else:
+            cur = f"{cur} {s}".strip() if cur else s
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def translate_text_to_arabic(sess, text: str | None, timeout_sec: float = 5.0) -> str:
+    """ترجمة قصة/وصف العمل الإنجليزي إلى العربية عبر Google Translate GTX مع MyMemory كاحتياطي."""
+    if not TRANSLATE_DESCRIPTIONS_AR:
+        return ""
+    clean = re.sub(r"<[^>]+>", " ", (text or ""))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not needs_arabic_translation(clean):
+        return ""
+    if len(clean) > 2400:
+        clean = clean[:2400]
+
+    h_key = hashlib.sha1(clean.encode("utf-8")).hexdigest()
+    with _TRANS_AR_LOCK:
+        if h_key in _TRANS_AR_CACHE:
+            return _TRANS_AR_CACHE[h_key]
+
+    parts: list[str] = []
+    for ck in _split_translation_chunks(clean, 900):
+        translated = ""
+        # 1) Google Translate GTX (مجاني بدون مفتاح)
+        try:
+            r = sess.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "auto", "tl": "ar", "dt": "t", "q": ck},
+                headers={"Accept": "application/json,text/plain,*/*"},
+                timeout=timeout_sec,
+            )
+            if r.status_code == 200 and r.text:
+                dec = r.json()
+                if isinstance(dec, list) and dec and isinstance(dec[0], list):
+                    joined = "".join(str(seg[0]) for seg in dec[0] if isinstance(seg, list) and seg and seg[0])
+                    joined = re.sub(r"\s+", " ", joined).strip()
+                    if len(re.findall(r"[\u0600-\u06FF]", joined)) >= 3:
+                        translated = joined
+        except Exception:
+            pass
+
+        # 2) احتياطي: MyMemory API
+        if not translated and len(ck) <= 480:
+            try:
+                r2 = sess.get(
+                    "https://api.mymemory.translated.net/get",
+                    params={"q": ck, "langpair": "en|ar"},
+                    headers={"Accept": "application/json"},
+                    timeout=timeout_sec,
+                )
+                if r2.status_code == 200 and r2.text:
+                    t2 = str(((r2.json() or {}).get("responseData") or {}).get("translatedText") or "").strip()
+                    if t2 and "MYMEMORY WARNING" not in t2.upper() and len(re.findall(r"[\u0600-\u06FF]", t2)) >= 3:
+                        translated = re.sub(r"\s+", " ", t2).strip()
+            except Exception:
+                pass
+
+        if not translated:
+            return ""
+        parts.append(translated)
+
+    final_ar = " ".join(parts).strip()
+    if final_ar:
+        with _TRANS_AR_LOCK:
+            _TRANS_AR_CACHE[h_key] = final_ar
+    return final_ar
 
 def get_text_without_badges(el) -> str:
     if not el:
@@ -1524,6 +1622,7 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                 if (g.get("name") if isinstance(g, dict) else g)
             ]
 
+            desc_ar = translate_text_to_arabic(session, desc) if needs_arabic_translation(desc) else ""
             guard.record_success()
             ms = int((time.time() - t0) * 1000)
             entry = {
@@ -1535,11 +1634,13 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                     "ok": True,
                     "source_id": sid,
                     "latency_ms": ms,
+                    "description_ar": desc_ar,
                     "detail": {
                         "id": manga_id,
                         "title": title,
                         "cover": cover,
                         "description": desc,
+                        "description_ar": desc_ar,
                         "status": status,
                         "genres": genres,
                     },
@@ -1916,6 +2017,7 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
             if not chapters:
                 return sid, None, "no_chapters"
 
+            desc_ar = translate_text_to_arabic(session, desc) if needs_arabic_translation(desc) else ""
             guard.record_success()
             ms = int((time.time() - t0) * 1000)
             entry = {
@@ -1927,11 +2029,13 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
                     "ok": True,
                     "source_id": sid,
                     "latency_ms": ms,
+                    "description_ar": desc_ar,
                     "detail": {
                         "id": manga_id,
                         "title": title,
                         "cover": cover,
                         "description": desc,
+                        "description_ar": desc_ar,
                         "status": status,
                         "genres": genres,
                     },
@@ -2963,6 +3067,80 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
                 print(f"[COVER_SYNC] upsert_covers ERR: {type(e).__name__}")
 
 
+def sync_pending_translations(poster, api_key: str, batch_limit: int = TRANSLATE_SYNC_BATCH_LIMIT) -> None:
+    """ترجمة دفعة من قصص الأعمال الإنجليزية المكيشة التي لا تملك description_ar وحفظها دائماً على السيرفر."""
+    if not TRANSLATE_DESCRIPTIONS_AR or batch_limit <= 0:
+        return
+
+    try:
+        r = server_request_with_retry(
+            poster,
+            "GET",
+            API_ENDPOINT,
+            api_key,
+            params={"action": "translations_pending", "lang": "en", "limit": str(batch_limit)},
+            timeout=25,
+            max_attempts=2,
+        )
+        if r is None or r.status_code != 200:
+            print(f"[TRANS_SYNC] translations_pending HTTP {r.status_code if r is not None else 0}")
+            return
+        payload = r.json() or {}
+    except Exception as e:
+        print(f"[TRANS_SYNC] translations_pending ERR: {type(e).__name__}")
+        return
+
+    items = payload.get("items") or []
+    if not items:
+        print(f"[TRANS_SYNC] All cached EN descriptions translated (total={payload.get('total_translated', 0)})")
+        return
+
+    tr_sess = requests.Session(impersonate="chrome")
+    out_entries: list[dict] = []
+    for it in items:
+        desc_en = str(it.get("description_en") or "").strip()
+        if not desc_en:
+            continue
+        desc_ar = translate_text_to_arabic(tr_sess, desc_en, timeout_sec=5.0)
+        if desc_ar:
+            out_entries.append({
+                "work_key": str(it.get("work_key") or ""),
+                "cache_key": str(it.get("cache_key") or ""),
+                "source_id": str(it.get("source_id") or ""),
+                "manga_id": str(it.get("manga_id") or ""),
+                "title": str(it.get("title") or ""),
+                "description_en": desc_en,
+                "description_ar": desc_ar,
+            })
+        time.sleep(0.15)
+    try:
+        tr_sess.close()
+    except Exception:
+        pass
+
+    if out_entries:
+        try:
+            up = server_request_with_retry(
+                poster,
+                "POST",
+                f"{API_ENDPOINT}?action=upsert_translations",
+                api_key,
+                json_body={"entries": out_entries},
+                timeout=30,
+                max_attempts=3,
+            )
+            if up is not None and up.status_code == 200:
+                j = up.json() or {}
+                print(
+                    f"[TRANS_SYNC] saved={j.get('saved', 0)}/{len(items)} | "
+                    f"cache_patched={j.get('cache_patched', 0)} | total_translated={j.get('total_translated', 0)}"
+                )
+            else:
+                print(f"[TRANS_SYNC] upsert_translations HTTP {up.status_code if up is not None else 0}")
+        except Exception as e:
+            print(f"[TRANS_SYNC] upsert_translations ERR: {type(e).__name__}")
+
+
 def warm_home_feeds(poster, api_key: str, force_refresh: bool = True) -> None:
     for lang in ("ar", "en"):
         try:
@@ -3381,6 +3559,9 @@ def main():
 
     # 6.5. فقرة مستقلة لسحب وتحديث الأغلفة فقط حسب cover_priority والتحقق بالبكسل (استبدال بدون مسح القديم)
     sync_pending_covers(poster, API_KEY, batch_limit=COVER_SYNC_BATCH_LIMIT)
+
+    # 6.6. ترجمة قصص الأعمال الإنجليزية تلقائياً إلى العربية (description_ar) وحفظها دائماً على السيرفر
+    sync_pending_translations(poster, API_KEY, batch_limit=TRANSLATE_SYNC_BATCH_LIMIT)
 
     # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة وترقية الأغلفة
     warm_home_feeds(poster, API_KEY, force_refresh=False)
