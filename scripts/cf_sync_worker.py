@@ -50,9 +50,9 @@ INGEST_BATCH_SIZE = int(os.environ.get("INGEST_BATCH_SIZE", "45"))
 HOSTINGER_FALLBACK_SOURCES = {"starz", "azorafly", "linkmanga_en", "lekmanga", "lionzmanga"}
 MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "12"))
 MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "12"))
-COVER_FIX_PROBE_LIMIT = int(os.environ.get("COVER_FIX_PROBE_LIMIT", "35"))
-SYNC_CONTENT_WITHOUT_COVERS = os.environ.get("SYNC_CONTENT_WITHOUT_COVERS", "1").strip().lower() not in ("0", "false", "no")
+SYNC_CONTENT_WITHOUT_COVERS = os.environ.get("SYNC_CONTENT_WITHOUT_COVERS", "0").strip().lower() in ("1", "true", "yes")
 COVER_SYNC_BATCH_LIMIT = int(os.environ.get("COVER_SYNC_BATCH_LIMIT", "25"))
+LOCALIZE_COVERS_LIMIT = int(os.environ.get("LOCALIZE_COVERS_LIMIT", "25"))
 COVER_MIN_HD_WIDTH = int(os.environ.get("COVER_MIN_HD_WIDTH", "420"))
 TRANSLATE_DESCRIPTIONS_AR = os.environ.get("TRANSLATE_DESCRIPTIONS_AR", "1").strip().lower() not in ("0", "false", "no")
 TRANSLATE_SYNC_BATCH_LIMIT = int(os.environ.get("TRANSLATE_SYNC_BATCH_LIMIT", "20"))
@@ -71,7 +71,7 @@ PAGES_TTL_SEC = 86400
 MIN_VALID_TS_MS = 1_577_836_800_000  # 2020-01-01T00:00:00Z
 MAX_FUTURE_SKEW_MS = 36 * 3_600_000
 
-# المصادر المفعّلة (تمت إضافة azorafly بمحرك iken_api خارج تصفية ستارز لتكيش فصوله الأحدث مباشرةً)
+# المصادر (تُصفّى تلقائياً عند التشغيل بناءً على المصادر المفعّلة في السيرفر عبر action=list)
 CF_SOURCES = [
     {"id": "starz", "base": "https://starzmanga.org", "engine": "madara", "lang": "ar"},
     {"id": "azorafly", "base": "https://azorafly.com", "api_host": "https://api.azorafly.com", "engine": "iken_api", "lang": "ar"},
@@ -326,10 +326,10 @@ def server_request_with_retry(
 
 
 def sync_live_source_urls(poster, api_key: str) -> None:
-    """قراءة أي روابط دومينات معدّلة ديناميكياً من السيرفر (source_url_overrides.json)"""
+    """قراءة المصادر المفعّلة وروابطها الديناميكية من السيرفر واستبعاد المصادر المعطّلة تلقائياً."""
     try:
         r = server_request_with_retry(poster, "GET", API_ENDPOINT, api_key, params={"action": "list"}, timeout=15)
-        if r.status_code != 200:
+        if r is None or r.status_code != 200:
             return
         payload = r.json()
         if not payload.get("ok") or not isinstance(payload.get("sources"), list):
@@ -339,13 +339,28 @@ def sync_live_source_urls(poster, api_key: str) -> None:
             for s in payload["sources"]
             if isinstance(s, dict) and s.get("id") and s.get("base_url")
         }
+        if not live_map:
+            return
+
         updated = 0
+        kept_sources: list[dict] = []
+        disabled_ids: list[str] = []
         for src in CF_SOURCES:
-            new_base = live_map.get(src["id"])
+            sid = src["id"].strip().lower()
+            if sid not in live_map:
+                disabled_ids.append(sid)
+                continue
+            new_base = live_map[sid]
             if new_base and new_base != src["base"].rstrip("/"):
-                print(f"[URL_OVERRIDE] {src['id']}: {src['base']} -> {new_base}")
+                print(f"[URL_OVERRIDE] {sid}: {src['base']} -> {new_base}")
                 src["base"] = new_base
                 updated += 1
+            kept_sources.append(src)
+
+        if kept_sources:
+            CF_SOURCES[:] = kept_sources
+        if disabled_ids:
+            print(f"[SOURCES_FILTER] Skipped {len(disabled_ids)} disabled source(s): {', '.join(disabled_ids)}")
         if updated:
             print(f"[URL_OVERRIDE] Applied {updated} dynamic URL override(s) from server")
     except Exception as e:
@@ -383,7 +398,6 @@ def compact_work_key(text: str) -> str:
     s = re.sub(r"\b(the|a|an|of|manhwa|manga|manhua|webtoon|comic|scans?|مانجا|مانهوا|مانها)\b", " ", s)
     s = re.sub(r"[^a-z0-9\u0621-\u064A]+", "", s)
     return s
-
 
 
 _TRANS_AR_LOCK = threading.Lock()
@@ -480,6 +494,7 @@ def translate_text_to_arabic(sess, text: str | None, timeout_sec: float = 5.0) -
         with _TRANS_AR_LOCK:
             _TRANS_AR_CACHE[h_key] = final_ar
     return final_ar
+
 
 def get_text_without_badges(el) -> str:
     if not el:
@@ -1241,7 +1256,6 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             "latest_chapters": chapters,
         })
     return items[:25]
-
 
 
 _IKEN_POST_IDS_LOCK = threading.Lock()
@@ -2417,7 +2431,7 @@ def fetch_staging_queue(poster, api_key: str, limit: int) -> list[dict]:
             poster, "GET", CACHE_SYNC_ENDPOINT, api_key,
             params={"action": "staging_queue", "limit": str(limit)}, timeout=18,
         )
-        if r.status_code == 200:
+        if r is not None and r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("items"), list):
                 return payload["items"]
@@ -2432,7 +2446,7 @@ def fetch_fresh_details_map(poster, api_key: str, min_remaining_sec: int) -> dic
             poster, "GET", API_ENDPOINT, api_key,
             params={"action": "fresh_details", "min_remaining": str(max(0, min_remaining_sec))}, timeout=15,
         )
-        if r.status_code == 200:
+        if r is not None and r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("fresh"), dict):
                 return payload["fresh"]
@@ -2703,32 +2717,32 @@ def post_ingest_batches(
             time.sleep(2.0)
 
 
-def run_server_cover_upgrade(poster, api_key: str, probe_limit: int = COVER_FIX_PROBE_LIMIT) -> None:
-    """ترقية الأغلفة الرديئة تلقائياً في الصفحة الرئيسية على السيرفر بالتحقق الفعلي دون تكسير أي صورة."""
+def run_server_localize_covers(poster, api_key: str, limit: int = LOCALIZE_COVERS_LIMIT) -> int:
+    """ضغط الأغلفة الخارجية الجديدة محلياً بصيغة WebP وتشغيل محرك الإنقاذ التلقائي (v7) لأغلفة 403 والفارغة."""
+    if limit <= 0:
+        return 0
     try:
         r = server_request_with_retry(
             poster,
             "GET",
             API_ENDPOINT,
             api_key,
-            params={"action": "fix_covers", "probe": "1", "limit": str(max(0, probe_limit))},
-            timeout=30,
+            params={"action": "localize_covers", "limit": str(max(1, limit))},
+            timeout=55,
             max_attempts=2,
         )
         if r is not None and r.status_code == 200:
-            st = (r.json() or {}).get("stats") or {}
+            j = r.json() or {}
             print(
-                f"[FIX_COVERS] updated={st.get('updated_total', 0)} "
-                f"cross={st.get('upgraded_by_cross_source', 0)} "
-                f"probe={st.get('upgraded_by_probe', 0)}/{st.get('probed_count', 0)} "
-                f"rem_low={st.get('remaining_low_res', 0)}"
+                f"[LOCALIZE_COVERS] localized={j.get('localized', 0)} | "
+                f"fallback_fixed={j.get('fallback_fixed', 0)} | failed={j.get('failed', 0)} | "
+                f"rem_ext={j.get('remaining_external', 0)} | total_webp={j.get('total_local_webp', 0)}"
             )
-        else:
-            print(f"[FIX_COVERS] HTTP {r.status_code if r is not None else 0}")
+            return int(j.get("localized") or 0)
+        print(f"[LOCALIZE_COVERS] HTTP {r.status_code if r is not None else 0}")
     except Exception as e:
-        print(f"[FIX_COVERS] ERR: {type(e).__name__}")
-
-
+        print(f"[LOCALIZE_COVERS] ERR: {type(e).__name__}")
+    return 0
 
 
 # =============================================================================
@@ -2945,7 +2959,7 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
             if isinstance(km, dict) and km.get("source_id") and km.get("cover")
         }
 
-        best_found: dict | None = None  # {"cover_url", "cover_source_id", "width", "height", "rank"}
+        best_found: dict | None = None
 
         # أ) فحص المطابقات المعروفة مسبقاً في catalog_index بالترتيب الصارم لـ cover_priority
         for sid in cover_priority:
@@ -2962,7 +2976,6 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
                 (w >= COVER_MIN_HD_WIDTH) == (best_found["width"] >= COVER_MIN_HD_WIDTH) and rank < best_found["rank"]
             ):
                 best_found = cand_obj
-            # إذا وجدنا غلافاً HD (>=420px) ضمن أعلى 6 مصادر أولوية، نتوقف فوراً
             if w >= COVER_MIN_HD_WIDTH and rank <= 5:
                 break
 
@@ -3024,8 +3037,8 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
             if best_found.get("image_b64"):
                 entry_obj["image_b64"] = best_found["image_b64"]
             upsert_entries.append(entry_obj)
-        else:
-            # لم نجد بديلاً — نبقي الغلاف القديم كما هو بدون مسحه أبداً
+        elif cur_cov:
+            # نبقي الغلاف القديم فقط إذا كان موجوداً فعلاً، أما الفارغ فنتركه لـ localize_covers ليعالجه بمحرك الإنقاذ
             upsert_entries.append({
                 "work_key": wk,
                 "title": title,
@@ -3168,7 +3181,7 @@ def main():
     poster = requests.Session(impersonate="chrome")
     ingest_url = f"{API_ENDPOINT}?action=ingest"
 
-    # 0. مزامنة الروابط المعدّلة ديناميكياً من السيرفر + خريطة التفاصيل السارية
+    # 0. مزامنة المصادر المفعّلة وروابطها المعدّلة ديناميكياً من السيرفر + خريطة التفاصيل السارية
     sync_live_source_urls(poster, API_KEY)
     src_map = {s["id"]: s for s in CF_SOURCES}
     ar_sources = [s for s in CF_SOURCES if s.get("lang") == "ar"]
@@ -3179,7 +3192,7 @@ def main():
     results_by_source: dict[str, list[dict]] = {}
     latency_by_source: dict[str, int] = {}
 
-    # 1. سحب الرئيسية لكل المصادر بالتوازي
+    # 1. سحب الرئيسية لكل المصادر المفعّلة بالتوازي
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = [pool.submit(fetch_source_worker, src) for src in CF_SOURCES]
         for fut in as_completed(futures):
@@ -3189,7 +3202,7 @@ def main():
             dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
             print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
-    # 1.2. بناء فهرس starz وتصفية المصادر الإضافية (lionzmanga / lekmanga) للإبقاء فقط على الأعمال غير الموجودة في starz
+    # 1.2. بناء فهرس starz وتصفية المصادر الإضافية للإبقاء فقط على الأعمال غير الموجودة في starz
     starz_slugs, starz_keys = fetch_starz_index(
         poster, API_KEY, fresh_details_map, results_by_source.get(PRIMARY_SOURCE_ID, [])
     )
@@ -3237,10 +3250,10 @@ def main():
             },
         })
 
-    # لو حظر Cloudflare المصادر الأساسية (starz / linkmanga_en) على IP الخاص بـ GitHub،
+    # لو حظر Cloudflare المصادر الأساسية المفعّلة على IP الخاص بـ GitHub،
     # نجعل سيرفر Hostinger يسحب أحدث تحديثاتها مباشرةً حتى لا ينقطع المصدر الأساسي
     for pri_sid in ("starz", "azorafly", "linkmanga_en"):
-        if not results_by_source.get(pri_sid):
+        if pri_sid in src_map and not results_by_source.get(pri_sid):
             try:
                 r_pri = server_request_with_retry(
                     poster, "GET", API_ENDPOINT, API_KEY,
@@ -3557,14 +3570,17 @@ def main():
     if bg_entries:
         post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=INGEST_BATCH_SIZE, tag="BG_INGEST")
 
-    # 6.5. فقرة مستقلة لسحب وتحديث الأغلفة فقط حسب cover_priority والتحقق بالبكسل (استبدال بدون مسح القديم)
+    # 6.5. فقرة مستقلة لسحب وتحديث الأغلفة حسب cover_priority والتحقق بالبكسل (استبدال بدون مسح القديم)
     sync_pending_covers(poster, API_KEY, batch_limit=COVER_SYNC_BATCH_LIMIT)
+
+    # 6.55. ضغط الأغلفة الخارجية الجديدة أو الفارغة أو المحجوبة (403) إلى WebP محلي عبر محرك الإنقاذ (v7)
+    loc_fixed = run_server_localize_covers(poster, API_KEY, limit=LOCALIZE_COVERS_LIMIT)
 
     # 6.6. ترجمة قصص الأعمال الإنجليزية تلقائياً إلى العربية (description_ar) وحفظها دائماً على السيرفر
     sync_pending_translations(poster, API_KEY, batch_limit=TRANSLATE_SYNC_BATCH_LIMIT)
 
-    # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة وترقية الأغلفة
-    warm_home_feeds(poster, API_KEY, force_refresh=False)
+    # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة وضغط الأغلفة
+    warm_home_feeds(poster, API_KEY, force_refresh=(loc_fixed > 0))
 
 
 if __name__ == "__main__":
