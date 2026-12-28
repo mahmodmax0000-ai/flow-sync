@@ -1,3 +1,17 @@
+#!/usr/bin/env python3
+"""
+MangaFlow GitHub Actions — Arabic-Only Instant Sync & Cache Worker
+==================================================================
+- مخصّص للمصادر العربية فقط (AR Only) لأقصى سرعة واستقرار.
+- يسحب كل جديد ينزل في المصادر العربية المفعّلة (starz, azorafly, lekmanga, lionzmanga, 3asq, linkmanga, olympustaff, mangatik).
+- يكيّش فوراً في نفس الدورة:
+  1) أحدث تحديثات الصفحة الرئيسية (feed)
+  2) صفحة العمل وقائمة الفصول الكاملة (detail) في sources_cache.sqlite
+  3) روابط صور الفصل الجديد (pages) في chapter_pages_cache.sqlite لتحرير العمل فوراً من بوابة الانتظار (is_ready = 1)
+  4) ضغط وإنقاذ الأغلفة الجديدة كـ WebP محلي على /covers/ عبر محرك sources.php v7 (بما فيها أغلفة 403)
+  5) تسخين home_feed للغة العربية فوراً ليظهر الفصل الجديد للمستخدمين في لحظتها.
+"""
+
 import base64
 import hashlib
 import io
@@ -22,56 +36,62 @@ CACHE_SYNC_ENDPOINT = os.environ.get(
     API_ENDPOINT.rsplit("/", 1)[0] + "/cache_sync.php",
 ).strip()
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "").strip()
-PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip()
+PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip().lower()
 
 SOURCE_TIMEOUT_SEC = float(os.environ.get("SOURCE_TIMEOUT_SEC", "10.0"))
 CHAPTER_TIMEOUT_SEC = float(os.environ.get("CHAPTER_TIMEOUT_SEC", "9.0"))
 DETAIL_TIMEOUT_SEC = float(os.environ.get("DETAIL_TIMEOUT_SEC", "11.0"))
-MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "10"))
+MAX_WORKERS = int(os.environ.get("SYNC_MAX_WORKERS", "8"))
 
-# حماية ضد حظر Cloudflare: سقف تزامن لكل دومين + تهدئة بين الطلبات + قاطع دائرة تلقائي
+# حماية ضد حظر Cloudflare و Hostinger 429
 PER_HOST_CONCURRENCY = int(os.environ.get("PER_HOST_CONCURRENCY", "2"))
-PER_HOST_MIN_INTERVAL_SEC = float(os.environ.get("PER_HOST_MIN_INTERVAL_SEC", "0.45"))
+PER_HOST_MIN_INTERVAL_SEC = float(os.environ.get("PER_HOST_MIN_INTERVAL_SEC", "0.55"))
 SOURCE_CB_THRESHOLD = int(os.environ.get("SOURCE_CB_THRESHOLD", "4"))
-MAX_DETAIL_JOBS_PER_SOURCE = int(os.environ.get("MAX_DETAIL_JOBS_PER_SOURCE", "20"))
+MAX_DETAIL_JOBS_PER_SOURCE = int(os.environ.get("MAX_DETAIL_JOBS_PER_SOURCE", "25"))
 
-# إعدادات الكاش والتوسّع + بوابة الجاهزية (Staging Gate)
-PREFETCH_DETAILS_AR = int(os.environ.get("PREFETCH_DETAILS_AR", "20"))
-PREFETCH_DETAILS_EN = int(os.environ.get("PREFETCH_DETAILS_EN", "8"))
-PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "12"))
-PREFETCH_CHAPTERS_EN = int(os.environ.get("PREFETCH_CHAPTERS_EN", "5"))
+# إعدادات الكاش الفوري للعربي فقط (AR-Only)
+PREFETCH_DETAILS_AR = int(os.environ.get("PREFETCH_DETAILS_AR", "25"))
+PREFETCH_CHAPTERS_AR = int(os.environ.get("PREFETCH_CHAPTERS_AR", "20"))
+CHAPTERS_PER_UPDATED_WORK = int(os.environ.get("CHAPTERS_PER_UPDATED_WORK", "3"))
+# تكيش عميق لعمل عربي واحد كامل في كل دورة بجميع فصوله وصفحاته (مع راحة ضد الحظر)
+DEEP_COMPLETE_WORKS_PER_RUN = int(os.environ.get("DEEP_COMPLETE_WORKS_PER_RUN", "1"))
+DEEP_MAX_CHAPTERS_PER_RUN = int(os.environ.get("DEEP_MAX_CHAPTERS_PER_RUN", "40"))
+DEEP_REST_EVERY_CHAPTERS = int(os.environ.get("DEEP_REST_EVERY_CHAPTERS", "15"))
+DEEP_REST_SECONDS = float(os.environ.get("DEEP_REST_SECONDS", "12.0"))
+MAX_PAGINATED_CHAPTER_PAGES = int(os.environ.get("MAX_PAGINATED_CHAPTER_PAGES", "160"))
 WARM_QUEUE_LIMIT = int(os.environ.get("WARM_QUEUE_LIMIT", "60"))
-STAGING_QUEUE_LIMIT = int(os.environ.get("STAGING_QUEUE_LIMIT", "50"))
-AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "6"))
+STAGING_QUEUE_LIMIT = int(os.environ.get("STAGING_QUEUE_LIMIT", "60"))
+AR_CATALOG_EXPAND_PER_SOURCE = int(os.environ.get("AR_CATALOG_EXPAND_PER_SOURCE", "4"))
 FRESH_MIN_REMAINING_SEC = int(os.environ.get("FRESH_MIN_REMAINING_SEC", "3600"))
-MAX_SERVER_STAGING_ITEMS = int(os.environ.get("MAX_SERVER_STAGING_ITEMS", "8"))
-SERVER_REQ_MIN_INTERVAL_SEC = float(os.environ.get("SERVER_REQ_MIN_INTERVAL_SEC", "1.4"))
+MAX_SERVER_STAGING_ITEMS = int(os.environ.get("MAX_SERVER_STAGING_ITEMS", "10"))
+SERVER_REQ_MIN_INTERVAL_SEC = float(os.environ.get("SERVER_REQ_MIN_INTERVAL_SEC", "1.3"))
 INGEST_BATCH_SIZE = int(os.environ.get("INGEST_BATCH_SIZE", "45"))
-HOSTINGER_FALLBACK_SOURCES = {"starz", "azorafly", "linkmanga_en", "lekmanga", "lionzmanga"}
-MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "12"))
-MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "12"))
+
+HOSTINGER_FALLBACK_SOURCES = {"starz", "azorafly", "lekmanga", "lionzmanga", "3asq", "linkmanga"}
+MAX_HOSTINGER_DETAIL_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_DETAIL_FALLBACKS", "14"))
+MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS", "14"))
+
+# الأغلفة: سحب روابط الأغلفة مع العمل الجديد + ضغط وإنقاذ WebP محلياً في نفس الدورة
 SYNC_CONTENT_WITHOUT_COVERS = os.environ.get("SYNC_CONTENT_WITHOUT_COVERS", "0").strip().lower() in ("1", "true", "yes")
-COVER_SYNC_BATCH_LIMIT = int(os.environ.get("COVER_SYNC_BATCH_LIMIT", "25"))
+COVER_SYNC_BATCH_LIMIT = int(os.environ.get("COVER_SYNC_BATCH_LIMIT", "15"))
 LOCALIZE_COVERS_LIMIT = int(os.environ.get("LOCALIZE_COVERS_LIMIT", "25"))
 COVER_MIN_HD_WIDTH = int(os.environ.get("COVER_MIN_HD_WIDTH", "420"))
-TRANSLATE_DESCRIPTIONS_AR = os.environ.get("TRANSLATE_DESCRIPTIONS_AR", "1").strip().lower() not in ("0", "false", "no")
-TRANSLATE_SYNC_BATCH_LIMIT = int(os.environ.get("TRANSLATE_SYNC_BATCH_LIMIT", "20"))
 
 # المصادر العربية الإضافية التي تُكيش منها فقط الأعمال غير الموجودة في starz
+# (azorafly خارج هذه القائمة عن قصد لتكيش أحدث فصوله فوراً دائماً)
 STARZ_DEDUP_SOURCES = {
     s.strip().lower()
-    for s in os.environ.get("STARZ_DEDUP_SOURCES", "lionzmanga,lekmanga").split(",")
+    for s in os.environ.get("STARZ_DEDUP_SOURCES", "lionzmanga,lekmanga,3asq,linkmanga").split(",")
     if s.strip()
 }
 
 DETAIL_TTL_AR_SEC = 86400
-DETAIL_TTL_EN_SEC = 86400
 PAGES_TTL_SEC = 86400
 
 MIN_VALID_TS_MS = 1_577_836_800_000  # 2020-01-01T00:00:00Z
 MAX_FUTURE_SKEW_MS = 36 * 3_600_000
 
-# المصادر (تُصفّى تلقائياً عند التشغيل بناءً على المصادر المفعّلة في السيرفر عبر action=list)
+# المصادر العربية فقط (تُصفّى وتُحدَّث روابطها تلقائياً من السيرفر عبر action=list&lang=ar)
 CF_SOURCES = [
     {"id": "starz", "base": "https://starzmanga.org", "engine": "madara", "lang": "ar"},
     {"id": "azorafly", "base": "https://azorafly.com", "api_host": "https://api.azorafly.com", "engine": "iken_api", "lang": "ar"},
@@ -81,11 +101,6 @@ CF_SOURCES = [
     {"id": "3asq", "base": "https://3asq.online", "engine": "madara", "lang": "ar"},
     {"id": "linkmanga", "base": "https://link-manga.net", "engine": "madara", "lang": "ar"},
     {"id": "mangatik", "base": "https://mangatik.com", "engine": "mangatik", "lang": "ar"},
-    {"id": "linkmanga_en", "base": "https://linkmanga.com", "engine": "madara", "lang": "en"},
-    {"id": "aquamanga_en", "base": "https://aquamanga.io", "engine": "madara", "lang": "en"},
-    {"id": "mangaeclipse_en", "base": "https://mangaeclipse.com", "engine": "madara", "lang": "en"},
-    {"id": "arenascan_en", "base": "https://arenascan.com", "engine": "themesia", "lang": "en"},
-    {"id": "kingofshojo_en", "base": "https://kingofshojo.com", "engine": "themesia", "lang": "en"},
 ]
 
 ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
@@ -162,10 +177,6 @@ class SourceGuard:
         with self._cb_lock:
             return self._tripped
 
-    def trip_reason(self) -> str:
-        with self._cb_lock:
-            return self._trip_reason
-
     def record_success(self) -> None:
         with self._cb_lock:
             self._consecutive_blocks = 0
@@ -184,7 +195,7 @@ class SourceGuard:
         with self._rate_lock:
             now = time.monotonic()
             wait = self._next_allowed - now
-            jitter = random.uniform(0.05, 0.25)
+            jitter = random.uniform(0.08, 0.30)
             self._next_allowed = max(now, self._next_allowed) + self.min_interval + jitter
         if wait > 0:
             time.sleep(wait)
@@ -274,7 +285,7 @@ _SERVER_NEXT_ALLOWED = 0.0
 
 
 def pace_server_request(min_gap: float | None = None) -> None:
-    """تهدئة جميع الطلبات المرسلة إلى manga-flow.com لمنع HTTP 429 من Hostinger/Cloudflare"""
+    """تهدئة جميع الطلبات المرسلة إلى manga-flow.com لمنع HTTP 429"""
     global _SERVER_NEXT_ALLOWED
     gap = SERVER_REQ_MIN_INTERVAL_SEC if min_gap is None else max(0.0, min_gap)
     with _SERVER_RATE_LOCK:
@@ -295,7 +306,6 @@ def server_request_with_retry(
     timeout: int = 30,
     max_attempts: int = 4,
 ):
-    """إرسال طلب إلى سيرفر manga-flow.com مع تهدئة وإعادة محاولة ذكية عند 429 أو 5xx"""
     headers = api_auth_headers(api_key, json_body=(json_body is not None))
     last_resp = None
     for attempt in range(1, max_attempts + 1):
@@ -325,46 +335,52 @@ def server_request_with_retry(
     return last_resp
 
 
-def sync_live_source_urls(poster, api_key: str) -> None:
-    """قراءة المصادر المفعّلة وروابطها الديناميكية من السيرفر واستبعاد المصادر المعطّلة تلقائياً."""
+def sync_live_ar_sources(poster, api_key: str) -> set[str]:
+    """قراءة المصادر العربية المفعّلة فقط وروابطها الديناميكية من السيرفر."""
     try:
-        r = server_request_with_retry(poster, "GET", API_ENDPOINT, api_key, params={"action": "list"}, timeout=15)
+        r = server_request_with_retry(
+            poster, "GET", API_ENDPOINT, api_key,
+            params={"action": "list", "lang": "ar"}, timeout=15,
+        )
         if r is None or r.status_code != 200:
-            return
+            return {s["id"] for s in CF_SOURCES}
         payload = r.json()
         if not payload.get("ok") or not isinstance(payload.get("sources"), list):
-            return
+            return {s["id"] for s in CF_SOURCES}
         live_map = {
             str(s.get("id") or "").strip().lower(): str(s.get("base_url") or "").strip().rstrip("/")
             for s in payload["sources"]
-            if isinstance(s, dict) and s.get("id") and s.get("base_url")
+            if isinstance(s, dict) and s.get("id") and s.get("base_url") and (s.get("lang") or "ar") == "ar"
         }
         if not live_map:
-            return
+            return {s["id"] for s in CF_SOURCES}
 
         updated = 0
-        kept_sources: list[dict] = []
-        disabled_ids: list[str] = []
+        kept: list[dict] = []
+        skipped_disabled: list[str] = []
         for src in CF_SOURCES:
             sid = src["id"].strip().lower()
             if sid not in live_map:
-                disabled_ids.append(sid)
+                skipped_disabled.append(sid)
                 continue
             new_base = live_map[sid]
             if new_base and new_base != src["base"].rstrip("/"):
                 print(f"[URL_OVERRIDE] {sid}: {src['base']} -> {new_base}")
                 src["base"] = new_base
                 updated += 1
-            kept_sources.append(src)
+            kept.append(src)
 
-        if kept_sources:
-            CF_SOURCES[:] = kept_sources
-        if disabled_ids:
-            print(f"[SOURCES_FILTER] Skipped {len(disabled_ids)} disabled source(s): {', '.join(disabled_ids)}")
+        if kept:
+            CF_SOURCES[:] = kept
+        if skipped_disabled:
+            print(f"[AR_SOURCES] Skipped disabled: {', '.join(skipped_disabled)}")
         if updated:
-            print(f"[URL_OVERRIDE] Applied {updated} dynamic URL override(s) from server")
+            print(f"[AR_SOURCES] Applied {updated} dynamic URL override(s)")
+        print(f"[AR_SOURCES] Active AR sources ({len(CF_SOURCES)}): {', '.join(s['id'] for s in CF_SOURCES)}")
+        return set(live_map.keys())
     except Exception as e:
-        print(f"[URL_OVERRIDE] Skip: {type(e).__name__}")
+        print(f"[AR_SOURCES] Skip live sync: {type(e).__name__}")
+        return {s["id"] for s in CF_SOURCES}
 
 
 def extract_page_title(html: str) -> str:
@@ -398,102 +414,6 @@ def compact_work_key(text: str) -> str:
     s = re.sub(r"\b(the|a|an|of|manhwa|manga|manhua|webtoon|comic|scans?|مانجا|مانهوا|مانها)\b", " ", s)
     s = re.sub(r"[^a-z0-9\u0621-\u064A]+", "", s)
     return s
-
-
-_TRANS_AR_LOCK = threading.Lock()
-_TRANS_AR_CACHE: dict[str, str] = {}
-
-
-def needs_arabic_translation(text: str | None) -> bool:
-    t = re.sub(r"\s+", " ", (text or "").strip())
-    if len(t) < 12:
-        return False
-    ar_cnt = len(re.findall(r"[\u0600-\u06FF]", t))
-    lat_cnt = len(re.findall(r"[A-Za-z]", t))
-    if lat_cnt < 10:
-        return False
-    return (ar_cnt / max(1, ar_cnt + lat_cnt)) < 0.20
-
-
-def _split_translation_chunks(text: str, max_chars: int = 900) -> list[str]:
-    if len(text) <= max_chars:
-        return [text]
-    sentences = re.split(r"(?<=[\.\!\?])\s+", text)
-    chunks: list[str] = []
-    cur = ""
-    for s in sentences:
-        if cur and (len(cur) + len(s) + 1) > max_chars:
-            chunks.append(cur)
-            cur = s
-        else:
-            cur = f"{cur} {s}".strip() if cur else s
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
-def translate_text_to_arabic(sess, text: str | None, timeout_sec: float = 5.0) -> str:
-    """ترجمة قصة/وصف العمل الإنجليزي إلى العربية عبر Google Translate GTX مع MyMemory كاحتياطي."""
-    if not TRANSLATE_DESCRIPTIONS_AR:
-        return ""
-    clean = re.sub(r"<[^>]+>", " ", (text or ""))
-    clean = re.sub(r"\s+", " ", clean).strip()
-    if not needs_arabic_translation(clean):
-        return ""
-    if len(clean) > 2400:
-        clean = clean[:2400]
-
-    h_key = hashlib.sha1(clean.encode("utf-8")).hexdigest()
-    with _TRANS_AR_LOCK:
-        if h_key in _TRANS_AR_CACHE:
-            return _TRANS_AR_CACHE[h_key]
-
-    parts: list[str] = []
-    for ck in _split_translation_chunks(clean, 900):
-        translated = ""
-        # 1) Google Translate GTX (مجاني بدون مفتاح)
-        try:
-            r = sess.get(
-                "https://translate.googleapis.com/translate_a/single",
-                params={"client": "gtx", "sl": "auto", "tl": "ar", "dt": "t", "q": ck},
-                headers={"Accept": "application/json,text/plain,*/*"},
-                timeout=timeout_sec,
-            )
-            if r.status_code == 200 and r.text:
-                dec = r.json()
-                if isinstance(dec, list) and dec and isinstance(dec[0], list):
-                    joined = "".join(str(seg[0]) for seg in dec[0] if isinstance(seg, list) and seg and seg[0])
-                    joined = re.sub(r"\s+", " ", joined).strip()
-                    if len(re.findall(r"[\u0600-\u06FF]", joined)) >= 3:
-                        translated = joined
-        except Exception:
-            pass
-
-        # 2) احتياطي: MyMemory API
-        if not translated and len(ck) <= 480:
-            try:
-                r2 = sess.get(
-                    "https://api.mymemory.translated.net/get",
-                    params={"q": ck, "langpair": "en|ar"},
-                    headers={"Accept": "application/json"},
-                    timeout=timeout_sec,
-                )
-                if r2.status_code == 200 and r2.text:
-                    t2 = str(((r2.json() or {}).get("responseData") or {}).get("translatedText") or "").strip()
-                    if t2 and "MYMEMORY WARNING" not in t2.upper() and len(re.findall(r"[\u0600-\u06FF]", t2)) >= 3:
-                        translated = re.sub(r"\s+", " ", t2).strip()
-            except Exception:
-                pass
-
-        if not translated:
-            return ""
-        parts.append(translated)
-
-    final_ar = " ".join(parts).strip()
-    if final_ar:
-        with _TRANS_AR_LOCK:
-            _TRANS_AR_CACHE[h_key] = final_ar
-    return final_ar
 
 
 def get_text_without_badges(el) -> str:
@@ -559,8 +479,8 @@ def extract_clean_title(card, title_el, link_el, slug: str) -> str:
     return title_from_slug(slug)
 
 
-def format_chapter_fallback_title(ch_num: str, lang: str) -> str:
-    return f"Chapter {ch_num}" if lang == "en" else f"الفصل {ch_num}"
+def format_chapter_fallback_title(ch_num: str) -> str:
+    return f"الفصل {ch_num}"
 
 
 def clean_date_label(label: str | None) -> str:
@@ -749,7 +669,6 @@ _CF_IMG_W_RE = re.compile(r"(/cdn-cgi/image/(?:[^/]*?,)?(?:w|width)=)(\d+)", re.
 
 
 def cover_quality_info(url: str | None) -> tuple[int, str | None]:
-    """ترجع (درجة الجودة 0..3، رابط النسخة الأصلية المقترحة للتحقق إن وُجدت)."""
     u = (url or "").strip()
     if not u or not is_valid_img_url(u):
         return 0, None
@@ -852,7 +771,6 @@ def normalize_safe_cover_url(url: str) -> str:
 
 
 def probe_upgrade_cover_url(session, cover_url: str | None, referer: str) -> str | None:
-    """التحقق الفعلي عبر الجلسة النشطة (200/206) قبل استبدال غلاف مصغّر بالنسخة الأصلية عالية الدقة."""
     if not cover_url:
         return cover_url
     quality, candidate = cover_quality_info(cover_url)
@@ -883,7 +801,6 @@ def probe_upgrade_cover_url(session, cover_url: str | None, referer: str) -> str
 
 
 def _pick_srcset_url(srcset: str, base_url: str = "") -> tuple[str, int]:
-    """اختيار أعلى دقة متاحة داخل srcset (أكبر عرض w أو كثافة x) بدلاً من أول مصغّرة."""
     best_url = ""
     best_weight = -1
     for idx, part in enumerate(srcset.split(",")):
@@ -965,7 +882,7 @@ def clean_chapter_rel_id(href: str) -> str:
     return path.strip("/")
 
 
-def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: int) -> list[dict]:
+def parse_madara(html: str, base_url: str, source_id: str, now_ms: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     cards = soup.select(".page-item-detail, .manga__item, .c-tabs-item__content, article.aqua-manga-card")
     items, seen = [], set()
@@ -1043,8 +960,8 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
             chapters.append({
                 "id": rel_id,
                 "chapter": ch_num,
-                "title": ch_txt or format_chapter_fallback_title(ch_num, lang),
-                "language": lang,
+                "title": ch_txt or format_chapter_fallback_title(ch_num),
+                "language": "ar",
                 "publish_at": pub_label,
                 "added_timestamp_ms": ch_ts,
                 "support_source_id": source_id,
@@ -1066,7 +983,7 @@ def parse_madara(html: str, base_url: str, source_id: str, lang: str, now_ms: in
     return items[:25]
 
 
-def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: int) -> list[dict]:
+def parse_themesia(html: str, base_url: str, source_id: str, now_ms: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     cards = soup.select(".uta, .bs")
     items, seen = [], set()
@@ -1142,8 +1059,8 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
             chapters.append({
                 "id": rel_id,
                 "chapter": ch_num,
-                "title": ch_txt or format_chapter_fallback_title(ch_num, lang),
-                "language": lang,
+                "title": ch_txt or format_chapter_fallback_title(ch_num),
+                "language": "ar",
                 "publish_at": time_lbl,
                 "added_timestamp_ms": ch_ts,
                 "support_source_id": source_id,
@@ -1161,8 +1078,8 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                 chapters.append({
                     "id": f"{slug}/chapter-{ch_num.replace('.', '-')}",
                     "chapter": ch_num,
-                    "title": ep_txt or format_chapter_fallback_title(ch_num, lang),
-                    "language": lang,
+                    "title": ep_txt or format_chapter_fallback_title(ch_num),
+                    "language": "ar",
                     "publish_at": time_lbl,
                     "added_timestamp_ms": ch_ts,
                     "support_source_id": source_id,
@@ -1184,7 +1101,7 @@ def parse_themesia(html: str, base_url: str, source_id: str, lang: str, now_ms: 
     return items[:25]
 
 
-def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: int) -> list[dict]:
+def parse_mangatik(html: str, base_url: str, source_id: str, now_ms: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     items, seen = [], set()
     for idx, card in enumerate(soup.select("article.manga-card")):
@@ -1237,8 +1154,8 @@ def parse_mangatik(html: str, base_url: str, source_id: str, lang: str, now_ms: 
                 chapters.append({
                     "id": rel_id,
                     "chapter": ch_num,
-                    "title": ch_txt or format_chapter_fallback_title(ch_num, lang),
-                    "language": lang,
+                    "title": ch_txt or format_chapter_fallback_title(ch_num),
+                    "language": "ar",
                     "publish_at": time_lbl,
                     "added_timestamp_ms": card_ts,
                     "support_source_id": source_id,
@@ -1313,18 +1230,10 @@ def is_iken_chapter_locked(ch_obj: dict) -> bool:
     except (TypeError, ValueError):
         pass
     status = str(ch_obj.get("chapterStatus") or ch_obj.get("status") or "").strip().upper()
-    if status in ("LOCKED", "PREMIUM", "PAID", "PRIVATE", "DRAFT"):
-        return True
-    return False
+    return status in ("LOCKED", "PREMIUM", "PAID", "PRIVATE", "DRAFT")
 
 
-def parse_iken_chapters_list(
-    raw_chapters: list,
-    slug: str,
-    source_id: str,
-    lang: str,
-    now_ms: int,
-) -> list[dict]:
+def parse_iken_chapters_list(raw_chapters: list, slug: str, source_id: str, now_ms: int) -> list[dict]:
     chapters: list[dict] = []
     seen_ids: set[str] = set()
 
@@ -1355,15 +1264,15 @@ def parse_iken_chapters_list(
         pub_raw = str(ch.get("createdAt") or ch.get("updatedAt") or ch.get("publishAt") or "").strip()
         ch_ts = parse_relative_ts_ms(pub_raw, now_ms - idx * 100)
         if ch_title_raw and ch_num and ch_num not in ch_title_raw:
-            disp_title = f"{format_chapter_fallback_title(ch_num, lang)} - {ch_title_raw}"
+            disp_title = f"{format_chapter_fallback_title(ch_num)} - {ch_title_raw}"
         else:
-            disp_title = ch_title_raw or format_chapter_fallback_title(ch_num or str(idx + 1), lang)
+            disp_title = ch_title_raw or format_chapter_fallback_title(ch_num or str(idx + 1))
 
         chapters.append({
             "id": rel_id,
             "chapter": ch_num or str(idx + 1),
             "title": disp_title,
-            "language": lang,
+            "language": "ar",
             "publish_at": pub_raw,
             "added_timestamp_ms": ch_ts,
             "support_source_id": source_id,
@@ -1373,13 +1282,7 @@ def parse_iken_chapters_list(
     return chapters
 
 
-def parse_iken_posts(
-    posts: list,
-    base_url: str,
-    source_id: str,
-    lang: str,
-    now_ms: int,
-) -> list[dict]:
+def parse_iken_posts(posts: list, base_url: str, source_id: str, now_ms: int) -> list[dict]:
     items: list[dict] = []
     seen: set[str] = set()
 
@@ -1411,7 +1314,7 @@ def parse_iken_posts(
         if cover and not is_valid_img_url(cover):
             cover = None
 
-        chapters = parse_iken_chapters_list(post.get("chapters") or [], slug, source_id, lang, now_ms - idx * 200)
+        chapters = parse_iken_chapters_list(post.get("chapters") or [], slug, source_id, now_ms - idx * 200)
         post_ts = parse_relative_ts_ms(str(post.get("updatedAt") or post.get("createdAt") or ""), now_ms - idx * 200)
         best_ts = max([post_ts] + [int(c.get("added_timestamp_ms") or 0) for c in chapters], default=0)
         latest_ch = chapters[0]["chapter"] if chapters else ""
@@ -1430,7 +1333,6 @@ def parse_iken_posts(
 
 
 def extract_iken_chapter_images(html_text: str, base_url: str, manga_id: str = "") -> list[str]:
-    """استخراج صور فصل Iken بالترتيب الصحيح من JSON/RSC أو DOM مع استبعاد صور الغلاف /featured/."""
     ordered: list[tuple[int, int, str]] = []
     seen: set[str] = set()
 
@@ -1438,11 +1340,8 @@ def extract_iken_chapter_images(html_text: str, base_url: str, manga_id: str = "
         if not is_valid_img_url(u):
             return False
         low = u.lower()
-        if any(bad in low for bad in ("/featured/", "/banners/", "/avatars/", "/logos/", "favicon", "discord")):
-            return False
-        return True
+        return not any(bad in low for bad in ("/featured/", "/banners/", "/avatars/", "/logos/", "favicon", "discord"))
 
-    # 1) فك سلاسل Next.js RSC المهربة (\"images\":[{\"url\":\"...\",\"order\":1}]) أو JSON العادي
     unescaped = html_text.replace('\\"', '"').replace("\\/", "/")
     for arr_txt in re.findall(r'"images"\s*:\s*\[([^\]]{15,500000})\]', unescaped, re.I):
         try:
@@ -1476,7 +1375,6 @@ def extract_iken_chapter_images(html_text: str, base_url: str, manga_id: str = "
         ordered.sort(key=lambda x: (x[0], x[1]))
         return [x[2] for x in ordered]
 
-    # 2) مطابقة مباشرة لمسار /upload/series/{manga_id}/ داخل الصفحة
     urls: list[str] = []
     seen2: set[str] = set()
     for raw_u in re.findall(r'https?://[^"\'\s<>\\]+/upload/series/[^"\'\s<>\\]+\.(?:webp|jpe?g|png|avif)(?:\?[^"\'\s<>\\]*)?', unescaped, re.I):
@@ -1488,7 +1386,6 @@ def extract_iken_chapter_images(html_text: str, base_url: str, manga_id: str = "
     if len(urls) >= 2:
         return urls
 
-    # 3) احتياطي DOM عبر extract_chapter_page_urls العام مع تصفية /featured/
     dom = extract_chapter_page_urls(html_text, base_url, "iken_api")
     return [u for u in dom if _is_page_img(u)]
 
@@ -1506,7 +1403,6 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
     t0 = time.time()
     base = src["base"].rstrip("/")
     api_host = iken_api_host_for(src)
-    lang = src.get("lang") or "ar"
     now_ms = int(t0 * 1000)
 
     with guard.semaphore:
@@ -1521,11 +1417,7 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
             hdrs_api = iken_api_headers(base)
             last_reason = "iken_detail_empty"
 
-            # أ) محاولة endpoint المباشر /api/post?postSlug=
-            for post_url in (
-                f"{api_host}/api/post?postSlug={manga_id}",
-                f"{base}/api/post?postSlug={manga_id}",
-            ):
+            for post_url in (f"{api_host}/api/post?postSlug={manga_id}", f"{base}/api/post?postSlug={manga_id}"):
                 try:
                     guard.pace()
                     r = session.get(post_url, headers=hdrs_api, timeout=DETAIL_TIMEOUT_SEC)
@@ -1547,7 +1439,6 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                 except Exception:
                     continue
 
-            # ب) إذا لم نحصل على post_id بعد، نبحث عنه عبر /api/query ثم صفحة HTML
             if not post_id:
                 q_term = str(item.get("title") or manga_id.replace("-", " ")).strip()
                 try:
@@ -1559,8 +1450,7 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                         timeout=DETAIL_TIMEOUT_SEC,
                     )
                     if rq.status_code == 200 and rq.text:
-                        posts = (rq.json() or {}).get("posts") or []
-                        for p in posts:
+                        for p in ((rq.json() or {}).get("posts") or []):
                             if isinstance(p, dict) and str(p.get("slug") or "").strip().lower() == manga_id.lower():
                                 post_obj = post_obj or p
                                 if p.get("id") is not None:
@@ -1585,7 +1475,6 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                 except Exception:
                     pass
 
-            # ج) جلب قائمة الفصول الكاملة عبر /api/chapters?postId=...
             if post_id and len(raw_chapters) < 5:
                 for ch_url in (
                     f"{api_host}/api/chapters?postId={post_id}&skip=0&take=1000&order=desc",
@@ -1616,7 +1505,7 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                     except Exception:
                         continue
 
-            chapters = parse_iken_chapters_list(raw_chapters, manga_id, sid, lang, now_ms)
+            chapters = parse_iken_chapters_list(raw_chapters, manga_id, sid, now_ms)
             if not chapters:
                 if last_reason.startswith("cf_"):
                     guard.record_block(last_reason)
@@ -1636,31 +1525,28 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
                 if (g.get("name") if isinstance(g, dict) else g)
             ]
 
-            desc_ar = translate_text_to_arabic(session, desc) if needs_arabic_translation(desc) else ""
             guard.record_success()
             ms = int((time.time() - t0) * 1000)
             entry = {
                 "source_id": sid,
                 "action": "detail",
                 "params": {"id": manga_id},
-                "ttl_sec": DETAIL_TTL_AR_SEC if lang == "ar" else DETAIL_TTL_EN_SEC,
+                "ttl_sec": DETAIL_TTL_AR_SEC,
                 "data": {
                     "ok": True,
                     "source_id": sid,
                     "latency_ms": ms,
-                    "description_ar": desc_ar,
                     "detail": {
                         "id": manga_id,
                         "title": title,
                         "cover": cover,
                         "description": desc,
-                        "description_ar": desc_ar,
                         "status": status,
                         "genres": genres,
                     },
                     "chapters": chapters,
                     "count": len(chapters),
-                    "synced_by": "github_actions_iken_detail",
+                    "synced_by": "github_actions_ar_iken",
                 },
             }
             return sid, entry, "ok"
@@ -1669,19 +1555,44 @@ def prefetch_iken_detail_entry(src: dict, item: dict) -> tuple[str, dict | None,
 
 
 def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str]:
+    """استخراج جميع صور وصفحات الفصل بالكامل (ts_reader + JS arrays + DOM + noscript)."""
     js_urls: list[str] = []
     seen_js: set[str] = set()
-    for block in re.findall(r'(?:"images"\s*:\s*|chapter_preloaded_images\s*=\s*)[\[\{]([^\]\}]{10,400000})[\]\}]', html, re.I):
-        for raw in re.findall(r'["\'](https?:(?:\\\/|/){2}[^"\']+)["\']', block, re.I):
-            cleaned = raw.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace(" ", "%20")
-            full = urljoin(base_url + "/", cleaned)
-            if is_valid_img_url(full) and full not in seen_js:
-                seen_js.add(full)
-                js_urls.append(full)
-    if len(js_urls) >= 3:
-        return js_urls
+
+    def _add_js(raw_u: str) -> None:
+        cleaned = raw_u.strip().replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace(" ", "%20")
+        full = normalize_safe_cover_url(urljoin(base_url + "/", cleaned))
+        if is_valid_img_url(full) and full not in seen_js:
+            seen_js.add(full)
+            js_urls.append(full)
+
+    # 1) Themesia ts_reader.run({... "sources":[{"images":[...]}] ...})
+    for ts_m in re.findall(r'ts_reader\.run\s*\(\s*(\{[\s\S]{20,800000}?\})\s*\)', html, re.I):
+        try:
+            obj = json.loads(ts_m)
+            for src_entry in (obj.get("sources") or []):
+                if isinstance(src_entry, dict) and isinstance(src_entry.get("images"), list):
+                    for raw in src_entry["images"]:
+                        if isinstance(raw, str):
+                            _add_js(raw)
+        except Exception:
+            pass
+
+    # 2) مصفوفات الصور العامة (Madara chapter_preloaded_images / JSON "images":[...])
+    if len(js_urls) < 3:
+        for block in re.findall(r'(?:"images"\s*:\s*|chapter_preloaded_images\s*=\s*)[\[\{]([^\]\}]{10,800000})[\]\}]', html, re.I):
+            for raw in re.findall(r'["\'](https?:(?:\\\/|/){2}[^"\']+)["\']', block, re.I):
+                _add_js(raw)
 
     soup = BeautifulSoup(html, "html.parser")
+    # فك أي <noscript> داخل منطقة القراءة لأن بعض إضافات LazyLoad تضع الصور الحقيقية داخله
+    for ns in soup.select(".reading-content noscript, #readerarea noscript, .chapter-content noscript"):
+        ns_txt = ns.string or ns.get_text()
+        if ns_txt and "<img" in ns_txt.lower():
+            ns_soup = BeautifulSoup(ns_txt, "html.parser")
+            for im_node in ns_soup.find_all("img"):
+                ns.insert_after(im_node)
+
     selectors = (
         "#readerarea img, .reading-content img, .chapter-images img, "
         ".chapter-content img, .page-break img, img.wp-manga-chapter-img, "
@@ -1692,11 +1603,15 @@ def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str
     dom_urls: list[str] = []
     seen: set[str] = set()
     for img in soup.select(selectors):
-        for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "data-litespeed-src", "src"):
+        for attr in ("data-src", "data-lazy-src", "data-original", "data-cfsrc", "data-litespeed-src", "data-srcset", "src"):
             val = (img.get(attr) or "").strip()
             if not val or val.lower().startswith("data:") or val.lower().endswith(".svg"):
                 continue
-            full = urljoin(base_url + "/", val.replace(" ", "%20"))
+            if attr == "data-srcset":
+                val, _ = _pick_srcset_url(val, base_url)
+                if not val:
+                    continue
+            full = normalize_safe_cover_url(urljoin(base_url + "/", val.replace(" ", "%20")))
             if is_valid_img_url(full):
                 if full not in seen:
                     seen.add(full)
@@ -1711,13 +1626,33 @@ def extract_chapter_page_urls(html: str, base_url: str, engine: str) -> list[str
                     continue
                 low = val.lower()
                 if any(h in low for h in ("tempmanhwa.", "tempsolo.", "mangalik.", "/manga/arb", "/data/manga_", "/wp-manga/data/")):
-                    full = urljoin(base_url + "/", val.replace(" ", "%20"))
+                    full = normalize_safe_cover_url(urljoin(base_url + "/", val.replace(" ", "%20")))
                     if is_valid_img_url(full) and full not in seen:
                         seen.add(full)
                         dom_urls.append(full)
                     break
 
+    # نعيد القائمة الأكبر دائماً لضمان عدم سقوط أي صورة من الفصل
     return dom_urls if len(dom_urls) >= len(js_urls) else js_urls
+
+
+def extract_paginated_chapter_urls(html: str, current_url: str) -> list[str]:
+    """اكتشاف الفصول المقسّمة لصفحات (Madara single-pager) لاستكمال سحب جميع صفحات الفصل."""
+    soup = BeautifulSoup(html, "html.parser")
+    pager = soup.select_one("select#single-pager, select.selectpicker.single-pager, .select-pagination select")
+    if not pager:
+        return []
+    urls: list[str] = []
+    seen: set[str] = set()
+    for opt in pager.find_all("option"):
+        raw = (opt.get("data-redirect") or opt.get("value") or "").strip()
+        if not raw or not (raw.startswith("http") or raw.startswith("/")):
+            continue
+        full = urljoin(current_url, raw)
+        if full not in seen:
+            seen.add(full)
+            urls.append(full)
+    return urls[:MAX_PAGINATED_CHAPTER_PAGES]
 
 
 def extract_detail_metadata(
@@ -1748,7 +1683,6 @@ def extract_detail_metadata(
                 cover_candidates.append(og_url)
         if fallback_cover and is_valid_img_url(fallback_cover):
             cover_candidates.append(normalize_safe_cover_url(fallback_cover))
-
         cover = max(cover_candidates, key=cover_quality_score) if cover_candidates else fallback_cover
 
     desc_el = soup.select_one(
@@ -1778,7 +1712,6 @@ def parse_chapter_rows_from_soup(
     soup: BeautifulSoup,
     selectors: str,
     source_id: str,
-    lang: str,
     now_ms: int,
     manga_id: str = "",
 ) -> list[dict]:
@@ -1803,7 +1736,6 @@ def parse_chapter_rows_from_soup(
         num_node = row.select_one(".chapternum, .epl-num") if getattr(row, "name", "") != "a" else None
         num_source = num_node.get_text(" ", strip=True) if num_node else ch_txt
         ch_num = extract_ch_num_str(num_source, rel_id.rsplit("/", 1)[-1]) or str(idx + 1)
-
         seen_ch.add(rel_id)
 
         date_el = (
@@ -1820,8 +1752,8 @@ def parse_chapter_rows_from_soup(
         chapters.append({
             "id": rel_id,
             "chapter": ch_num,
-            "title": ch_txt or format_chapter_fallback_title(ch_num, lang),
-            "language": lang,
+            "title": ch_txt or format_chapter_fallback_title(ch_num),
+            "language": "ar",
             "publish_at": pub_label,
             "added_timestamp_ms": ch_ts,
             "support_source_id": source_id,
@@ -1838,7 +1770,6 @@ def fetch_all_madara_chapters(
     raw_html: str,
     soup: BeautifulSoup,
     source_id: str,
-    lang: str,
     now_ms: int,
     manga_id: str,
 ) -> list[dict]:
@@ -1848,7 +1779,6 @@ def fetch_all_madara_chapters(
         soup,
         ".version-chap li.wp-manga-chapter, .listing-chapters_wrap li.wp-manga-chapter",
         source_id,
-        lang,
         now_ms,
         manga_id,
     )
@@ -1864,19 +1794,14 @@ def fetch_all_madara_chapters(
 
     try:
         guard.pace()
-        r_ajax = session.post(
-            manga_url.rstrip("/") + "/ajax/chapters/",
-            headers=ajax_headers,
-            timeout=DETAIL_TIMEOUT_SEC,
-        )
+        r_ajax = session.post(manga_url.rstrip("/") + "/ajax/chapters/", headers=ajax_headers, timeout=DETAIL_TIMEOUT_SEC)
         if (
             r_ajax.status_code == 200
             and r_ajax.text
             and not is_cf_blocked(r_ajax.text)
             and ("wp-manga-chapter" in r_ajax.text or "<li" in r_ajax.text)
         ):
-            ajax_soup = BeautifulSoup(r_ajax.text, "html.parser")
-            chs = parse_chapter_rows_from_soup(ajax_soup, madara_selectors, source_id, lang, now_ms, manga_id)
+            chs = parse_chapter_rows_from_soup(BeautifulSoup(r_ajax.text, "html.parser"), madara_selectors, source_id, now_ms, manga_id)
             if chs:
                 return chs
     except Exception:
@@ -1904,19 +1829,19 @@ def fetch_all_madara_chapters(
                 and not is_cf_blocked(r_wp.text)
                 and ("wp-manga-chapter" in r_wp.text or "<li" in r_wp.text)
             ):
-                wp_soup = BeautifulSoup(r_wp.text, "html.parser")
-                chs = parse_chapter_rows_from_soup(wp_soup, madara_selectors, source_id, lang, now_ms, manga_id)
+                chs = parse_chapter_rows_from_soup(BeautifulSoup(r_wp.text, "html.parser"), madara_selectors, source_id, now_ms, manga_id)
                 if chs:
                     return chs
         except Exception:
             pass
 
-    return parse_chapter_rows_from_soup(soup, madara_selectors, source_id, lang, now_ms, manga_id)
+    return parse_chapter_rows_from_soup(soup, madara_selectors, source_id, now_ms, manga_id)
 
 
 def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]:
     if src.get("engine") == "iken_api":
         return prefetch_iken_detail_entry(src, item)
+
     sid = src["id"]
     manga_id = (item.get("id") or "").strip().strip("/")
     if not manga_id:
@@ -1929,7 +1854,6 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
     t0 = time.time()
     base = src["base"].rstrip("/")
     eng = src["engine"]
-    lang = src.get("lang") or ("en" if sid.endswith("_en") else "ar")
     now_ms = int(t0 * 1000)
 
     known_url = lookup_manga_url(sid, manga_id)
@@ -1958,11 +1882,7 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
             for cand_url in candidate_urls:
                 try:
                     guard.pace()
-                    r = session.get(
-                        cand_url,
-                        headers=browser_headers(f"{base}/"),
-                        timeout=DETAIL_TIMEOUT_SEC,
-                    )
+                    r = session.get(cand_url, headers=browser_headers(f"{base}/"), timeout=DETAIL_TIMEOUT_SEC)
                     if r.status_code == 200 and r.text and not is_cf_blocked(r.text):
                         html_text = r.text
                         final_manga_url = str(getattr(r, "url", cand_url) or cand_url)
@@ -1997,33 +1917,24 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
                 return sid, None, "cf_title"
 
             if eng == "madara":
-                chapters = fetch_all_madara_chapters(
-                    guard, session, base, final_manga_url, html_text, soup, sid, lang, now_ms, manga_id
-                )
+                chapters = fetch_all_madara_chapters(guard, session, base, final_manga_url, html_text, soup, sid, now_ms, manga_id)
             elif eng == "themesia":
                 chapters = parse_chapter_rows_from_soup(
                     soup,
                     "#chapterlist li, .eplister li, ul.clstyle li, .bxcl li, .eplister a[href], .chapter-card a[href]",
                     sid,
-                    lang,
                     now_ms,
                     manga_id,
                 )
                 if not chapters:
                     chapters = parse_chapter_rows_from_soup(
-                        soup,
-                        f"a[href*='/series/{manga_id}/'], a[href*='/manga/{manga_id}/']",
-                        sid,
-                        lang,
-                        now_ms,
-                        manga_id,
+                        soup, f"a[href*='/series/{manga_id}/'], a[href*='/manga/{manga_id}/']", sid, now_ms, manga_id
                     )
             else:
                 chapters = parse_chapter_rows_from_soup(
                     soup,
                     ".chapter-list a, .chapters-list a, .chapters a[href], a[href*='/chapter'], a[href*='/manga/']",
                     sid,
-                    lang,
                     now_ms,
                     manga_id,
                 )
@@ -2031,31 +1942,28 @@ def prefetch_detail_entry(src: dict, item: dict) -> tuple[str, dict | None, str]
             if not chapters:
                 return sid, None, "no_chapters"
 
-            desc_ar = translate_text_to_arabic(session, desc) if needs_arabic_translation(desc) else ""
             guard.record_success()
             ms = int((time.time() - t0) * 1000)
             entry = {
                 "source_id": sid,
                 "action": "detail",
                 "params": {"id": manga_id},
-                "ttl_sec": DETAIL_TTL_AR_SEC if lang == "ar" else DETAIL_TTL_EN_SEC,
+                "ttl_sec": DETAIL_TTL_AR_SEC,
                 "data": {
                     "ok": True,
                     "source_id": sid,
                     "latency_ms": ms,
-                    "description_ar": desc_ar,
                     "detail": {
                         "id": manga_id,
                         "title": title,
                         "cover": cover,
                         "description": desc,
-                        "description_ar": desc_ar,
                         "status": status,
                         "genres": genres,
                     },
                     "chapters": chapters,
                     "count": len(chapters),
-                    "synced_by": "github_actions_detail_prefetch",
+                    "synced_by": "github_actions_ar_detail",
                 },
             }
             return sid, entry, "ok"
@@ -2081,31 +1989,16 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
         candidate_urls = [rel_id]
     elif eng == "madara":
         clean_rel = re.sub(r"^manga/", "", rel_id, flags=re.I)
-        candidate_urls = [
-            f"{base}/manga/{clean_rel}/?style=list",
-            f"{base}/manga/{clean_rel}/",
-            f"{base}/series/{clean_rel}/",
-        ]
+        candidate_urls = [f"{base}/manga/{clean_rel}/?style=list", f"{base}/manga/{clean_rel}/", f"{base}/series/{clean_rel}/"]
     elif eng == "iken_api":
         clean_rel = re.sub(r"^(?:series|manga)/", "", rel_id, flags=re.I)
-        candidate_urls = [
-            f"{base}/series/{clean_rel}",
-            f"{base}/series/{clean_rel}/",
-            f"{base}/manga/{clean_rel}",
-        ]
+        candidate_urls = [f"{base}/series/{clean_rel}", f"{base}/series/{clean_rel}/", f"{base}/manga/{clean_rel}"]
     elif eng == "themesia":
         clean_rel = re.sub(r"^(?:series|manga)/", "", rel_id, flags=re.I)
-        candidate_urls = [
-            f"{base}/{clean_rel}/",
-            f"{base}/series/{clean_rel}/",
-            f"{base}/manga/{clean_rel}/",
-        ]
+        candidate_urls = [f"{base}/{clean_rel}/", f"{base}/series/{clean_rel}/", f"{base}/manga/{clean_rel}/"]
     else:
         clean_rel = re.sub(r"^manga/", "", rel_id, flags=re.I)
-        candidate_urls = [
-            f"{base}/manga/{clean_rel}/",
-            f"{base}/{clean_rel}/",
-        ]
+        candidate_urls = [f"{base}/manga/{clean_rel}/", f"{base}/{clean_rel}/"]
 
     with guard.semaphore:
         if guard.is_tripped():
@@ -2116,11 +2009,7 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
             for ch_url in candidate_urls:
                 try:
                     guard.pace()
-                    r = session.get(
-                        ch_url,
-                        headers=browser_headers(f"{base}/"),
-                        timeout=CHAPTER_TIMEOUT_SEC,
-                    )
+                    r = session.get(ch_url, headers=browser_headers(f"{base}/"), timeout=CHAPTER_TIMEOUT_SEC)
                     if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
                         tag = f"cf_{r.status_code}"
                         guard.record_block(f"pages_{tag}")
@@ -2129,6 +2018,30 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
                     if r.status_code != 200 or not r.text:
                         continue
                     pages = extract_iken_chapter_images(r.text, base, manga_id) if eng == "iken_api" else extract_chapter_page_urls(r.text, base, eng)
+
+                    # لو تجاهل الموقع ?style=list وعرض صفحة واحدة فقط (Paged Mode)، نسحب كل صفحات الفصل المتبقية تلقائياً
+                    if eng != "iken_api" and len(pages) <= 2:
+                        cur_ch_url = str(getattr(r, "url", ch_url) or ch_url)
+                        pager_urls = extract_paginated_chapter_urls(r.text, cur_ch_url)
+                        if len(pager_urls) > len(pages):
+                            all_pages: list[str] = list(pages)
+                            seen_p = set(all_pages)
+                            cur_norm = cur_ch_url.rstrip("/")
+                            for p_url in pager_urls:
+                                if p_url.rstrip("/") == cur_norm:
+                                    continue
+                                guard.pace()
+                                rp = session.get(p_url, headers=browser_headers(ch_url), timeout=CHAPTER_TIMEOUT_SEC)
+                                if rp.status_code in (403, 429, 503) or is_cf_blocked(rp.text or ""):
+                                    break
+                                if rp.status_code == 200 and rp.text:
+                                    for img_u in extract_chapter_page_urls(rp.text, base, eng):
+                                        if img_u not in seen_p:
+                                            seen_p.add(img_u)
+                                            all_pages.append(img_u)
+                            if len(all_pages) > len(pages):
+                                pages = all_pages
+
                     if len(pages) >= 2:
                         guard.record_success()
                         return {
@@ -2140,7 +2053,7 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
                                 "ok": True,
                                 "pages": pages,
                                 "count": len(pages),
-                                "synced_by": "github_actions_prefetch",
+                                "synced_by": "github_actions_ar_pages_full",
                             },
                         }, "ok"
                 except Exception:
@@ -2152,16 +2065,11 @@ def prefetch_chapter_entry(src: dict, item: dict, ch: dict) -> tuple[dict | None
 
 
 def fallback_detail_via_hostinger(poster, source_id: str, manga_id: str, api_key: str) -> tuple[bool, list[dict], bool]:
-    """توجيه سحب صفحة عمل لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
     try:
         r = server_request_with_retry(
-            poster,
-            "GET",
-            API_ENDPOINT,
-            api_key,
+            poster, "GET", API_ENDPOINT, api_key,
             params={"action": "detail", "source": source_id, "id": manga_id, "force_server": "1"},
-            timeout=25,
-            max_attempts=2,
+            timeout=25, max_attempts=2,
         )
         if r is None:
             return False, [], False
@@ -2178,16 +2086,11 @@ def fallback_detail_via_hostinger(poster, source_id: str, manga_id: str, api_key
 
 
 def fallback_pages_via_hostinger(poster, source_id: str, manga_id: str, chapter_id: str, api_key: str) -> tuple[bool, int, bool]:
-    """توجيه سحب صور فصل لسيرفر Hostinger عند حظر GitHub بـ cf_403"""
     try:
         r = server_request_with_retry(
-            poster,
-            "GET",
-            API_ENDPOINT,
-            api_key,
+            poster, "GET", API_ENDPOINT, api_key,
             params={"action": "pages", "source": source_id, "id": manga_id, "chapter_id": chapter_id, "force_server": "1"},
-            timeout=25,
-            max_attempts=2,
+            timeout=25, max_attempts=2,
         )
         if r is None:
             return False, 0, False
@@ -2216,13 +2119,9 @@ def warm_server_side_item(poster, item: dict, api_key: str) -> tuple[str, bool, 
     try:
         if not detail_ok and sid and mid:
             r = server_request_with_retry(
-                poster,
-                "GET",
-                API_ENDPOINT,
-                api_key,
+                poster, "GET", API_ENDPOINT, api_key,
                 params={"action": "detail", "source": sid, "id": mid, "force_server": "1"},
-                timeout=22,
-                max_attempts=2,
+                timeout=22, max_attempts=2,
             )
             if r is not None:
                 if r.status_code == 429:
@@ -2233,13 +2132,9 @@ def warm_server_side_item(poster, item: dict, api_key: str) -> tuple[str, bool, 
 
         if not hit_429 and not pages_ok and c_src and cid:
             r2 = server_request_with_retry(
-                poster,
-                "GET",
-                API_ENDPOINT,
-                api_key,
+                poster, "GET", API_ENDPOINT, api_key,
                 params={"action": "pages", "source": c_src, "id": mid, "chapter_id": cid, "force_server": "1"},
-                timeout=22,
-                max_attempts=2,
+                timeout=22, max_attempts=2,
             )
             if r2 is not None:
                 if r2.status_code == 429:
@@ -2258,7 +2153,6 @@ def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
     sid = src["id"]
     base = src["base"].rstrip("/")
     eng = src["engine"]
-    lang = src.get("lang") or ("en" if sid.endswith("_en") else "ar")
     now_ms = int(t0 * 1000)
     guard = get_source_guard(sid)
 
@@ -2282,7 +2176,7 @@ def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
                             continue
                         payload = r.json()
                         posts = payload.get("posts") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
-                        parsed = parse_iken_posts(posts or [], base, sid, lang, now_ms)
+                        parsed = parse_iken_posts(posts or [], base, sid, now_ms)
                         if parsed:
                             guard.record_success()
                             return sid, parsed, ms
@@ -2311,30 +2205,26 @@ def fetch_source_worker(src: dict) -> tuple[str, list[dict], int]:
             for url in candidate_urls:
                 try:
                     guard.pace()
-                    r = session.get(
-                        url,
-                        headers=browser_headers(f"{base}/"),
-                        timeout=SOURCE_TIMEOUT_SEC,
-                    )
+                    r = session.get(url, headers=browser_headers(f"{base}/"), timeout=SOURCE_TIMEOUT_SEC)
                     ms = int((time.time() - t0) * 1000)
                     if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
-                        last_diag = f"HTTP {r.status_code} blocked={is_cf_blocked(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
+                        last_diag = f"HTTP {r.status_code} blocked={is_cf_blocked(r.text)} url={getattr(r, 'url', url)}"
                         if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
                             discard_session = True
                         continue
 
                     if eng == "madara":
-                        parsed = parse_madara(r.text, base, sid, lang, now_ms)
+                        parsed = parse_madara(r.text, base, sid, now_ms)
                     elif eng == "themesia":
-                        parsed = parse_themesia(r.text, base, sid, lang, now_ms)
+                        parsed = parse_themesia(r.text, base, sid, now_ms)
                     else:
-                        parsed = parse_mangatik(r.text, base, sid, lang, now_ms)
+                        parsed = parse_mangatik(r.text, base, sid, now_ms)
 
                     if parsed:
                         guard.record_success()
                         return sid, parsed, ms
 
-                    last_diag = f"HTTP 200 0_cards len={len(r.text)} url={getattr(r, 'url', url)} title={extract_page_title(r.text)!r}"
+                    last_diag = f"HTTP 200 0_cards len={len(r.text)} title={extract_page_title(r.text)!r}"
                 except Exception as e:
                     discard_session = True
                     last_diag = f"ERR {type(e).__name__}: {str(e)[:120]}"
@@ -2373,7 +2263,7 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
                             continue
                         payload = r.json()
                         posts = payload.get("posts") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
-                        items = parse_iken_posts(posts or [], base, sid, "ar", now_ms)
+                        items = parse_iken_posts(posts or [], base, sid, now_ms)
                         if items:
                             return sid, items
                     except Exception:
@@ -2397,21 +2287,17 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
             for url in urls:
                 try:
                     guard.pace()
-                    r = session.get(
-                        url,
-                        headers=browser_headers(f"{base}/"),
-                        timeout=SOURCE_TIMEOUT_SEC,
-                    )
+                    r = session.get(url, headers=browser_headers(f"{base}/"), timeout=SOURCE_TIMEOUT_SEC)
                     if r.status_code != 200 or not r.text or is_cf_blocked(r.text):
                         if r.status_code in (403, 429, 503) or is_cf_blocked(r.text or ""):
                             discard_session = True
                         continue
                     if eng == "madara":
-                        items = parse_madara(r.text, base, sid, "ar", now_ms)
+                        items = parse_madara(r.text, base, sid, now_ms)
                     elif eng == "themesia":
-                        items = parse_themesia(r.text, base, sid, "ar", now_ms)
+                        items = parse_themesia(r.text, base, sid, now_ms)
                     else:
-                        items = parse_mangatik(r.text, base, sid, "ar", now_ms)
+                        items = parse_mangatik(r.text, base, sid, now_ms)
                     if items:
                         return sid, items
                 except Exception:
@@ -2422,8 +2308,8 @@ def fetch_ar_catalog_page(src: dict, page_num: int) -> tuple[str, list[dict]]:
             guard.release_session(session, discard=discard_session)
 
 
-def fetch_staging_queue(poster, api_key: str, limit: int) -> list[dict]:
-    """جلب طابور بوابة الجاهزية الكامل (AR + EN: الأعمال المعلّقة is_ready=0 + warm_queue)"""
+def fetch_ar_staging_queue(poster, api_key: str, limit: int, ar_source_ids: set[str]) -> list[dict]:
+    """جلب طابور بوابة الجاهزية للمصادر العربية فقط."""
     if limit <= 0:
         return []
     try:
@@ -2434,7 +2320,16 @@ def fetch_staging_queue(poster, api_key: str, limit: int) -> list[dict]:
         if r is not None and r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("items"), list):
-                return payload["items"]
+                out = []
+                for it in payload["items"]:
+                    sid = str(it.get("source_id") or "").strip().lower()
+                    lang = str(it.get("lang") or "").strip().lower()
+                    if sid.endswith("_en") or lang == "en":
+                        continue
+                    if ar_source_ids and sid not in ar_source_ids:
+                        continue
+                    out.append(it)
+                return out
     except Exception as e:
         print(f"[STAGING_QUEUE] Skip: {type(e).__name__}")
     return []
@@ -2455,17 +2350,12 @@ def fetch_fresh_details_map(poster, api_key: str, min_remaining_sec: int) -> dic
     return {}
 
 
-# =============================================================================
-# STARZ DEDUP INDEX — استبعاد الأعمال الموجودة مسبقاً في starz للمصادر الإضافية
-# =============================================================================
-
 def fetch_starz_index(
     poster,
     api_key: str,
     fresh_details_map: dict[str, dict],
     live_starz_items: list[dict],
 ) -> tuple[set[str], set[str]]:
-    """يبني فهرساً محلياً سريعاً (slugs + compact keys) لكل أعمال starz المكيشة والحالية"""
     slugs: set[str] = set()
     compact_keys: set[str] = set()
 
@@ -2490,13 +2380,9 @@ def fetch_starz_index(
 
     try:
         r = server_request_with_retry(
-            poster,
-            "GET",
-            CACHE_SYNC_ENDPOINT,
-            api_key,
+            poster, "GET", CACHE_SYNC_ENDPOINT, api_key,
             params={"action": "manifest", "source": PRIMARY_SOURCE_ID},
-            timeout=25,
-            max_attempts=3,
+            timeout=25, max_attempts=3,
         )
         if r is not None and r.status_code == 200:
             payload = r.json()
@@ -2507,7 +2393,7 @@ def fetch_starz_index(
     except Exception as e:
         print(f"[STARZ_INDEX] Manifest skip: {type(e).__name__}")
 
-    print(f"[STARZ_INDEX] Loaded {len(slugs):,} slugs / {len(compact_keys):,} normalized keys for '{PRIMARY_SOURCE_ID}'")
+    print(f"[STARZ_INDEX] Loaded {len(slugs):,} slugs / {len(compact_keys):,} keys for '{PRIMARY_SOURCE_ID}'")
     return slugs, compact_keys
 
 
@@ -2519,9 +2405,6 @@ def filter_out_starz_works(
     starz_keys: set[str],
     use_server_batch_match: bool = True,
 ) -> tuple[list[dict], int]:
-    """
-    يُبقي فقط الأعمال غير الموجودة في starz (فحص محلي بالـ slug/الاسم ثم مطابقة ذكية عبر batch_match على السيرفر).
-    """
     if not items:
         return [], 0
 
@@ -2543,40 +2426,35 @@ def filter_out_starz_works(
     if not survivors or not use_server_batch_match:
         return survivors, skipped
 
-    # مطابقة إضافية عبر catalog_index في sources.php لاكتشاف الأعمال التي اختلف الـ slug فيها عن starz
     try:
         query_items = [
             {"title": str(it.get("title") or ""), "slug": str(it.get("id") or "")}
             for it in survivors[:250]
         ]
         r = server_request_with_retry(
-            poster,
-            "POST",
-            f"{API_ENDPOINT}?action=batch_match",
-            api_key,
+            poster, "POST", f"{API_ENDPOINT}?action=batch_match", api_key,
             json_body={"lang": "ar", "items": query_items},
-            timeout=20,
-            max_attempts=2,
+            timeout=20, max_attempts=2,
         )
         if r is not None and r.status_code == 200:
             payload = r.json()
             if payload.get("ok") and isinstance(payload.get("matched"), list):
-                starz_matched_queries: set[str] = set()
+                starz_matched: set[str] = set()
                 for m in payload["matched"]:
                     match_obj = m.get("match") if isinstance(m, dict) else None
                     if isinstance(match_obj, dict) and str(match_obj.get("source_id") or "").lower() == PRIMARY_SOURCE_ID:
                         q_str = str(m.get("query") or "").strip()
                         if q_str:
-                            starz_matched_queries.add(q_str.lower())
+                            starz_matched.add(q_str.lower())
                             ck_q = compact_work_key(q_str)
                             if ck_q:
                                 starz_keys.add(ck_q)
-                if starz_matched_queries:
+                if starz_matched:
                     final_items: list[dict] = []
                     for it in survivors:
                         t_low = str(it.get("title") or "").strip().lower()
                         s_low = str(it.get("id") or "").strip().lower()
-                        if (t_low and t_low in starz_matched_queries) or (s_low and s_low in starz_matched_queries):
+                        if (t_low and t_low in starz_matched) or (s_low and s_low in starz_matched):
                             skipped += 1
                             continue
                         final_items.append(it)
@@ -2603,20 +2481,14 @@ def should_skip_fresh_detail(
     return True
 
 
-def build_merged_feed(
-    results_by_source: dict[str, list[dict]],
-    primary_id: str,
-    src_map: dict[str, dict],
-) -> tuple[list[dict], str]:
-    primary_lang = (src_map.get(primary_id) or {}).get("lang", "ar")
+def build_merged_feed_ar(results_by_source: dict[str, list[dict]], primary_id: str) -> tuple[list[dict], str]:
     effective_primary = primary_id
-
     if not results_by_source.get(effective_primary):
         for s in CF_SOURCES:
             sid = s["id"]
-            if s.get("lang") == primary_lang and results_by_source.get(sid):
+            if results_by_source.get(sid):
                 effective_primary = sid
-                print(f"[MERGED] Primary '{primary_id}' unavailable; using fallback '{effective_primary}'")
+                print(f"[MERGED_AR] Primary '{primary_id}' unavailable; using fallback '{effective_primary}'")
                 break
 
     primary_items = results_by_source.get(effective_primary, [])
@@ -2637,8 +2509,6 @@ def build_merged_feed(
     for sid, items in results_by_source.items():
         if sid == effective_primary:
             continue
-        if (src_map.get(sid) or {}).get("lang", "ar") != primary_lang:
-            continue
         for sup in items:
             k = sup.get("title_key") or normalize_title_key(sup["title"])
             if not k or k not in by_key:
@@ -2655,7 +2525,6 @@ def build_merged_feed(
                 "updated_at_ms": sup.get("updated_at_ms", 0),
             })
 
-            # ترقية الغلاف داخل merged_feed إذا كان غلاف المصدر الداعم أعلى دقة من غلاف المصدر الأساسي
             if sup.get("cover") and cover_quality_score(sup.get("cover")) > cover_quality_score(base_it.get("cover")):
                 base_it["cover"] = sup["cover"]
                 base_it["cover_source_id"] = sid
@@ -2695,19 +2564,13 @@ def post_ingest_batches(
     tag: str = "INGEST",
 ) -> None:
     total_batches = (len(entries) + batch_size - 1) // batch_size
-
     for idx in range(0, len(entries), batch_size):
         batch = entries[idx : idx + batch_size]
         batch_num = (idx // batch_size) + 1
         try:
             resp = server_request_with_retry(
-                poster,
-                "POST",
-                ingest_url,
-                api_key,
-                json_body={"entries": batch},
-                timeout=35,
-                max_attempts=4,
+                poster, "POST", ingest_url, api_key,
+                json_body={"entries": batch}, timeout=35, max_attempts=4,
             )
             if resp is not None:
                 print(f"[{tag} {batch_num}/{total_batches}] HTTP {resp.status_code}: {resp.text[:300]}")
@@ -2718,18 +2581,14 @@ def post_ingest_batches(
 
 
 def run_server_localize_covers(poster, api_key: str, limit: int = LOCALIZE_COVERS_LIMIT) -> int:
-    """ضغط الأغلفة الخارجية الجديدة محلياً بصيغة WebP وتشغيل محرك الإنقاذ التلقائي (v7) لأغلفة 403 والفارغة."""
+    """ضغط الأغلفة الجديدة محلياً WebP وإنقاذ أي غلاف 403/فارغ عبر محرك sources.php v7."""
     if limit <= 0:
         return 0
     try:
         r = server_request_with_retry(
-            poster,
-            "GET",
-            API_ENDPOINT,
-            api_key,
+            poster, "GET", API_ENDPOINT, api_key,
             params={"action": "localize_covers", "limit": str(max(1, limit))},
-            timeout=55,
-            max_attempts=2,
+            timeout=55, max_attempts=2,
         )
         if r is not None and r.status_code == 200:
             j = r.json() or {}
@@ -2745,12 +2604,7 @@ def run_server_localize_covers(poster, api_key: str, limit: int = LOCALIZE_COVER
     return 0
 
 
-# =============================================================================
-# DEDICATED HD COVER SYNC ENGINE (مفصول عن سحب الفصول — حسب cover_priority والـ WxH الحقيقي)
-# =============================================================================
-
 def get_image_dimensions_from_bytes(data: bytes) -> tuple[int, int, str]:
-    """قراءة الأبعاد الحقيقية بالبكسل (Width, Height) لـ PNG / JPEG / WebP / GIF بدون مكتبات خارجية."""
     if not data or len(data) < 16:
         return 0, 0, "unknown"
     if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
@@ -2803,11 +2657,10 @@ def get_image_dimensions_from_bytes(data: bytes) -> tuple[int, int, str]:
 
 
 def _encode_cover_payload_b64(raw_bytes: bytes, max_upload_bytes: int = 1_200_000) -> str:
-    """ضغط الصورة محلياً إلى WebP (600px) إذا توفرت Pillow، أو إرسالها مباشرة إذا كانت <= 1.2MB ليضغطها السيرفر."""
     if not raw_bytes or len(raw_bytes) < 256:
         return ""
     try:
-        from PIL import Image as _PILImage  # optional
+        from PIL import Image as _PILImage
         with _PILImage.open(io.BytesIO(raw_bytes)) as im:
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGB")
@@ -2828,7 +2681,6 @@ def _encode_cover_payload_b64(raw_bytes: bytes, max_upload_bytes: int = 1_200_00
 
 
 def verify_cover_url_dimensions(sess, url: str, referer: str = "") -> tuple[str, int, int, str]:
-    """فحص فعلي لرابط الغلاف (مع تجربة الأصل بدون أبعاد WP) وإرجاع (الرابط، العرض، الارتفاع، image_b64)."""
     u = normalize_safe_cover_url(url)
     if not u or not is_valid_img_url(u):
         return "", 0, 0, ""
@@ -2840,9 +2692,7 @@ def verify_cover_url_dimensions(sess, url: str, referer: str = "") -> tuple[str,
             candidates.append(stripped)
     candidates.append(u)
 
-    hdrs = {
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-    }
+    hdrs = {"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"}
     if referer:
         hdrs["Referer"] = referer
 
@@ -2857,8 +2707,7 @@ def verify_cover_url_dimensions(sess, url: str, referer: str = "") -> tuple[str,
                 continue
             w, h, _ = get_image_dimensions_from_bytes(raw)
             if w > 0 and h > 0:
-                b64 = _encode_cover_payload_b64(raw)
-                return cand, w, h, b64
+                return cand, w, h, _encode_cover_payload_b64(raw)
         except Exception:
             continue
     return "", 0, 0, ""
@@ -2878,8 +2727,7 @@ def _cover_work_matches(target_keys: set[str], cand_title: str, cand_slug: str) 
             if len(ck) < 5:
                 continue
             if tk in ck or ck in tk:
-                ratio = min(len(tk), len(ck)) / max(1, max(len(tk), len(ck)))
-                if ratio >= 0.78:
+                if (min(len(tk), len(ck)) / max(1, max(len(tk), len(ck)))) >= 0.78:
                     return True
     return False
 
@@ -2887,8 +2735,7 @@ def _cover_work_matches(target_keys: set[str], cand_title: str, cand_slug: str) 
 def _build_cover_search_queries(title: str, slug: str) -> list[str]:
     queries: list[str] = []
     clean_slug = re.sub(r"-[0-9a-f]{6,10}$", "", (slug or "").strip(), flags=re.I)
-    slug_words = re.sub(r"[-_]+", " ", unquote(clean_slug)).strip()
-    slug_words = re.sub(r"\s+", " ", slug_words)
+    slug_words = re.sub(r"\s+", " ", re.sub(r"[-_]+", " ", unquote(clean_slug))).strip()
     if slug_words and len(slug_words) >= 3:
         queries.append(" ".join(slug_words.split()[:6]))
     t_clean = re.sub(r"\s+", " ", (title or "").strip())
@@ -2899,44 +2746,32 @@ def _build_cover_search_queries(title: str, slug: str) -> list[str]:
     return queries
 
 
-def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATCH_LIMIT) -> None:
-    """
-    فقرة مستقلة تماماً لسحب وتحديث الأغلفة فقط حسب الترتيب الصارم cover_priority من السيرفر.
-    تستبدل الغلاف القديم بالجديد فور التحقق من أبعاده الحقيقية بالبكسل، ولا تمسح أي غلاف قديم إن لم تجد بديلاً.
-    """
+def sync_pending_ar_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATCH_LIMIT) -> None:
+    """تحديث أغلفة الأعمال العربية المعلّقة فقط حسب cover_priority دون المساس بالقديم."""
     if batch_limit <= 0:
         return
-
     try:
         r = server_request_with_retry(
-            poster,
-            "GET",
-            API_ENDPOINT,
-            api_key,
-            params={"action": "covers_pending", "limit": str(batch_limit)},
-            timeout=30,
-            max_attempts=3,
+            poster, "GET", API_ENDPOINT, api_key,
+            params={"action": "covers_pending", "lang": "ar", "limit": str(batch_limit)},
+            timeout=30, max_attempts=3,
         )
         if r is None or r.status_code != 200:
-            print(f"[COVER_SYNC] covers_pending HTTP {r.status_code if r is not None else 0}")
+            print(f"[COVER_SYNC_AR] HTTP {r.status_code if r is not None else 0}")
             return
         payload = r.json() or {}
     except Exception as e:
-        print(f"[COVER_SYNC] covers_pending ERR: {type(e).__name__}")
+        print(f"[COVER_SYNC_AR] ERR: {type(e).__name__}")
         return
 
     items = payload.get("items") or []
     cover_priority = [str(s).strip().lower() for s in (payload.get("cover_priority") or []) if str(s).strip()]
     headers_map = payload.get("image_headers") if isinstance(payload.get("image_headers"), dict) else {}
-    total_pending = int(payload.get("total_pending") or 0)
-
     if not items or not cover_priority:
-        print(f"[COVER_SYNC] No pending covers (ready={payload.get('total_ready', 0)}, pending={total_pending})")
+        print(f"[COVER_SYNC_AR] No pending AR covers (ready={payload.get('total_ready', 0)})")
         return
 
-    print(f"[COVER_SYNC] Processing {len(items)}/{total_pending} pending covers using priority: {', '.join(cover_priority[:6])}...")
     prio_rank = {sid: idx for idx, sid in enumerate(cover_priority)}
-    top_search_sources = cover_priority[:8]
     img_sess = requests.Session(impersonate="chrome")
     upsert_entries: list[dict] = []
 
@@ -2952,7 +2787,6 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
 
         target_keys = {compact_work_key(title), compact_work_key(slug), wk}
         target_keys.discard("")
-
         known_by_src = {
             str(km.get("source_id") or "").strip().lower(): km
             for km in known_matches
@@ -2960,8 +2794,6 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
         }
 
         best_found: dict | None = None
-
-        # أ) فحص المطابقات المعروفة مسبقاً في catalog_index بالترتيب الصارم لـ cover_priority
         for sid in cover_priority:
             km = known_by_src.get(sid)
             if not km:
@@ -2979,52 +2811,8 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
             if w >= COVER_MIN_HD_WIDTH and rank <= 5:
                 break
 
-        # ب) إذا لم نصل بعد لغلاف HD ضمن أعلى المصادر، نبحث حياً بالتسلسل في أعلى المصادر غير الموجودة في known_by_src
-        if best_found is None or best_found["width"] < COVER_MIN_HD_WIDTH or best_found["rank"] > 5:
-            queries = _build_cover_search_queries(title, slug)
-            q_main = queries[0] if queries else ""
-            searched_here = 0
-            if q_main:
-                for sid in top_search_sources:
-                    if sid in known_by_src:
-                        continue
-                    if best_found is not None and best_found["width"] >= COVER_MIN_HD_WIDTH and prio_rank.get(sid, 999) >= best_found["rank"]:
-                        break
-                    if searched_here >= 4:
-                        break
-                    searched_here += 1
-                    try:
-                        sr = server_request_with_retry(
-                            poster,
-                            "GET",
-                            API_ENDPOINT,
-                            api_key,
-                            params={"action": "search", "source": sid, "q": q_main, "page": "1"},
-                            timeout=14,
-                            max_attempts=1,
-                        )
-                        if sr is None or sr.status_code != 200:
-                            continue
-                        s_items = (sr.json() or {}).get("items") or []
-                        for s_it in s_items:
-                            if not isinstance(s_it, dict) or not s_it.get("cover"):
-                                continue
-                            if not _cover_work_matches(target_keys, str(s_it.get("title") or ""), str(s_it.get("id") or "")):
-                                continue
-                            ref = str((headers_map.get(sid) or {}).get("Referer") or "")
-                            ver_url, w, h, img_b64 = verify_cover_url_dimensions(img_sess, str(s_it.get("cover") or ""), ref)
-                            if ver_url and w >= COVER_MIN_HD_WIDTH:
-                                rank = prio_rank.get(sid, 999)
-                                if best_found is None or best_found["width"] < COVER_MIN_HD_WIDTH or rank < best_found["rank"]:
-                                    best_found = {"cover_url": ver_url, "cover_source_id": sid, "width": w, "height": h, "rank": rank, "image_b64": img_b64}
-                                break
-                        if best_found is not None and best_found["width"] >= COVER_MIN_HD_WIDTH and best_found["rank"] <= 5:
-                            break
-                    except Exception:
-                        continue
-
         if best_found is not None and best_found["cover_url"]:
-            entry_obj = {
+            e = {
                 "work_key": wk,
                 "title": title,
                 "slug": slug,
@@ -3035,10 +2823,9 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
                 "keep_existing": False,
             }
             if best_found.get("image_b64"):
-                entry_obj["image_b64"] = best_found["image_b64"]
-            upsert_entries.append(entry_obj)
+                e["image_b64"] = best_found["image_b64"]
+            upsert_entries.append(e)
         elif cur_cov:
-            # نبقي الغلاف القديم فقط إذا كان موجوداً فعلاً، أما الفارغ فنتركه لـ localize_covers ليعالجه بمحرك الإنقاذ
             upsert_entries.append({
                 "work_key": wk,
                 "title": title,
@@ -3054,145 +2841,161 @@ def sync_pending_covers(poster, api_key: str, batch_limit: int = COVER_SYNC_BATC
         pass
 
     if upsert_entries:
-        chunk_size = 8
-        for idx_c in range(0, len(upsert_entries), chunk_size):
-            chunk = upsert_entries[idx_c : idx_c + chunk_size]
+        for i in range(0, len(upsert_entries), 8):
+            chunk = upsert_entries[i : i + 8]
             try:
                 up = server_request_with_retry(
-                    poster,
-                    "POST",
-                    f"{API_ENDPOINT}?action=upsert_covers",
-                    api_key,
-                    json_body={"entries": chunk},
-                    timeout=45,
-                    max_attempts=3,
+                    poster, "POST", f"{API_ENDPOINT}?action=upsert_covers", api_key,
+                    json_body={"entries": chunk}, timeout=45, max_attempts=3,
                 )
                 if up is not None and up.status_code == 200:
                     j = up.json() or {}
                     print(
-                        f"[COVER_SYNC] replaced={j.get('replaced', 0)} | webp_saved={j.get('localized_webp', 0)} | "
-                        f"kept={j.get('kept_existing', 0)} | local_total={j.get('local_webp_count', 0)} "
-                        f"({j.get('local_webp_mb', 0)}MB) | pending={j.get('remaining_pending', 0)}"
+                        f"[COVER_SYNC_AR] replaced={j.get('replaced', 0)} | webp={j.get('localized_webp', 0)} | "
+                        f"local_total={j.get('local_webp_count', 0)} | pending={j.get('remaining_pending', 0)}"
                     )
-                else:
-                    print(f"[COVER_SYNC] upsert_covers HTTP {up.status_code if up is not None else 0}")
             except Exception as e:
-                print(f"[COVER_SYNC] upsert_covers ERR: {type(e).__name__}")
+                print(f"[COVER_SYNC_AR] upsert ERR: {type(e).__name__}")
 
 
-def sync_pending_translations(poster, api_key: str, batch_limit: int = TRANSLATE_SYNC_BATCH_LIMIT) -> None:
-    """ترجمة دفعة من قصص الأعمال الإنجليزية المكيشة التي لا تملك description_ar وحفظها دائماً على السيرفر."""
-    if not TRANSLATE_DESCRIPTIONS_AR or batch_limit <= 0:
+def deep_complete_ar_works(poster, api_key: str, src_map: dict[str, dict], ingest_url: str) -> None:
+    """
+    يكمّل تكيش جميع الفصول الناقصة (بكل صفحاتها وصورها بالكامل) لعمل عربي واحد في كل دورة،
+    مع فاصل راحة آمن بين الدفعات لمنع حظر Cloudflare و Hostinger 429.
+    """
+    if DEEP_COMPLETE_WORKS_PER_RUN <= 0 or DEEP_MAX_CHAPTERS_PER_RUN <= 0:
         return
 
-    try:
-        r = server_request_with_retry(
-            poster,
-            "GET",
-            API_ENDPOINT,
-            api_key,
-            params={"action": "translations_pending", "lang": "en", "limit": str(batch_limit)},
-            timeout=25,
-            max_attempts=2,
-        )
-        if r is None or r.status_code != 200:
-            print(f"[TRANS_SYNC] translations_pending HTTP {r.status_code if r is not None else 0}")
-            return
-        payload = r.json() or {}
-    except Exception as e:
-        print(f"[TRANS_SYNC] translations_pending ERR: {type(e).__name__}")
-        return
+    order = [sid for sid in ("starz", "azorafly", "lionzmanga", "lekmanga", "3asq", "linkmanga") if sid in src_map]
+    total_saved_chapters = 0
+    total_saved_images = 0
+    works_completed = 0
 
-    items = payload.get("items") or []
-    if not items:
-        print(f"[TRANS_SYNC] All cached EN descriptions translated (total={payload.get('total_translated', 0)})")
-        return
-
-    tr_sess = requests.Session(impersonate="chrome")
-    out_entries: list[dict] = []
-    for it in items:
-        desc_en = str(it.get("description_en") or "").strip()
-        if not desc_en:
+    for sid in order:
+        if works_completed >= DEEP_COMPLETE_WORKS_PER_RUN or total_saved_chapters >= DEEP_MAX_CHAPTERS_PER_RUN:
+            break
+        s_obj = src_map[sid]
+        guard = get_source_guard(sid)
+        if guard.is_tripped():
             continue
-        desc_ar = translate_text_to_arabic(tr_sess, desc_en, timeout_sec=5.0)
-        if desc_ar:
-            out_entries.append({
-                "work_key": str(it.get("work_key") or ""),
-                "cache_key": str(it.get("cache_key") or ""),
-                "source_id": str(it.get("source_id") or ""),
-                "manga_id": str(it.get("manga_id") or ""),
-                "title": str(it.get("title") or ""),
-                "description_en": desc_en,
-                "description_ar": desc_ar,
-            })
-        time.sleep(0.15)
-    try:
-        tr_sess.close()
-    except Exception:
-        pass
 
-    if out_entries:
-        try:
-            up = server_request_with_retry(
-                poster,
-                "POST",
-                f"{API_ENDPOINT}?action=upsert_translations",
-                api_key,
-                json_body={"entries": out_entries},
-                timeout=30,
-                max_attempts=3,
-            )
-            if up is not None and up.status_code == 200:
-                j = up.json() or {}
-                print(
-                    f"[TRANS_SYNC] saved={j.get('saved', 0)}/{len(items)} | "
-                    f"cache_patched={j.get('cache_patched', 0)} | total_translated={j.get('total_translated', 0)}"
+        chosen_manga = ""
+        chosen_jobs: list[dict] = []
+        offset = 0
+        for _ in range(4):
+            try:
+                r = server_request_with_retry(
+                    poster, "GET", CACHE_SYNC_ENDPOINT, api_key,
+                    params={"action": "pending_chapters", "source": sid, "scope": "all", "offset": str(offset), "work_limit": "25"},
+                    timeout=22, max_attempts=2,
                 )
-            else:
-                print(f"[TRANS_SYNC] upsert_translations HTTP {up.status_code if up is not None else 0}")
-        except Exception as e:
-            print(f"[TRANS_SYNC] upsert_translations ERR: {type(e).__name__}")
+            except Exception:
+                break
+            if r is None or r.status_code != 200:
+                break
+            j = r.json() or {}
+            pending = j.get("pending") or []
+            if pending:
+                by_manga: dict[str, list[dict]] = defaultdict(list)
+                for p in pending:
+                    mid = str(p.get("manga_id") or "").strip()
+                    cid = str(p.get("chapter_id") or "").strip()
+                    if mid and cid:
+                        by_manga[mid].append({"manga_id": mid, "chapter_id": cid})
+                if by_manga:
+                    chosen_manga = next(iter(by_manga.keys()))
+                    chosen_jobs = by_manga[chosen_manga]
+                    break
+            if not j.get("has_more"):
+                break
+            offset = int(j.get("next_offset") or (offset + 25))
+
+        if not chosen_manga or not chosen_jobs:
+            continue
+
+        budget_left = max(1, DEEP_MAX_CHAPTERS_PER_RUN - total_saved_chapters)
+        batch_jobs = chosen_jobs[:budget_left]
+        print(
+            f"[DEEP_AR] Caching FULL chapters for {sid}/{chosen_manga}: "
+            f"{len(batch_jobs)}/{len(chosen_jobs)} missing chapter(s) (100% of pages/images per chapter)"
+        )
+
+        chunk_sz = max(5, DEEP_REST_EVERY_CHAPTERS)
+        for idx_s in range(0, len(batch_jobs), chunk_sz):
+            chunk = batch_jobs[idx_s : idx_s + chunk_sz]
+            entries_to_push: list[dict] = []
+            chunk_imgs = 0
+            for job in chunk:
+                if guard.is_tripped():
+                    break
+                p_entry, p_tag = prefetch_chapter_entry(s_obj, {"id": job["manga_id"]}, {"id": job["chapter_id"]})
+                if p_entry:
+                    pg_cnt = int((p_entry.get("data") or {}).get("count") or 0)
+                    chunk_imgs += pg_cnt
+                    entries_to_push.append(p_entry)
+                    print(f"[DEEP_AR_CH] {sid}/{job['chapter_id']} -> {pg_cnt} full pages")
+                elif sid in HOSTINGER_FALLBACK_SOURCES and (p_tag.startswith("cf_") or p_tag == "cb_skipped"):
+                    ok_p, cnt_p, hit_429 = fallback_pages_via_hostinger(poster, sid, job["manga_id"], job["chapter_id"], api_key)
+                    if ok_p:
+                        total_saved_chapters += 1
+                        total_saved_images += cnt_p
+                        print(f"[DEEP_AR_FB] {sid}/{job['chapter_id']} -> {cnt_p} full pages (Hostinger)")
+                    if hit_429:
+                        break
+
+            if entries_to_push:
+                post_ingest_batches(poster, ingest_url, api_key, entries_to_push, batch_size=25, tag="DEEP_AR_INGEST")
+                total_saved_chapters += len(entries_to_push)
+                total_saved_images += chunk_imgs
+
+            if (idx_s + chunk_sz) < len(batch_jobs) and DEEP_REST_SECONDS > 0 and not guard.is_tripped():
+                print(f"[DEEP_AR] Resting {DEEP_REST_SECONDS:.0f}s to prevent IP ban...")
+                time.sleep(DEEP_REST_SECONDS)
+
+        works_completed += 1
+
+    if total_saved_chapters > 0:
+        print(f"[DEEP_AR] Done: {total_saved_chapters} full chapters ({total_saved_images:,} total pages/images) across {works_completed} work(s)")
 
 
-def warm_home_feeds(poster, api_key: str, force_refresh: bool = True) -> None:
-    for lang in ("ar", "en"):
-        try:
-            params = {"action": "home_feed", "lang": lang}
-            if force_refresh:
-                params["refresh"] = "1"
-            r = server_request_with_retry(poster, "GET", API_ENDPOINT, api_key, params=params, timeout=30, max_attempts=4)
-            extra = ""
-            if r is not None and r.status_code == 200:
-                try:
-                    j = r.json()
-                    extra = f" ready={j.get('count')} staged={j.get('staged_pending_count')}"
-                except Exception:
-                    pass
-            code = r.status_code if r is not None else 0
-            print(f"[WARM_HOME] lang={lang} HTTP {code}{extra}")
-        except Exception as e:
-            print(f"[WARM_HOME] lang={lang} ERR: {type(e).__name__}")
+def warm_ar_home_feed(poster, api_key: str, force_refresh: bool = True) -> None:
+    """تسخين الرئيسية العربية فقط فوراً بعد إطلاق الفصول الجاهزة وضغط الأغلفة."""
+    try:
+        params = {"action": "home_feed", "lang": "ar"}
+        if force_refresh:
+            params["refresh"] = "1"
+        r = server_request_with_retry(poster, "GET", API_ENDPOINT, api_key, params=params, timeout=30, max_attempts=4)
+        extra = ""
+        if r is not None and r.status_code == 200:
+            try:
+                j = r.json()
+                extra = f" ready={j.get('count')} staged={j.get('staged_pending_count')}"
+            except Exception:
+                pass
+        print(f"[WARM_HOME_AR] HTTP {r.status_code if r is not None else 0}{extra}")
+    except Exception as e:
+        print(f"[WARM_HOME_AR] ERR: {type(e).__name__}")
 
 
 def main():
     if not API_KEY:
         raise RuntimeError("Missing MANGAFLOW_API_KEY env var")
 
+    t_run = time.time()
     poster = requests.Session(impersonate="chrome")
     ingest_url = f"{API_ENDPOINT}?action=ingest"
 
-    # 0. مزامنة المصادر المفعّلة وروابطها المعدّلة ديناميكياً من السيرفر + خريطة التفاصيل السارية
-    sync_live_source_urls(poster, API_KEY)
+    # 0. مزامنة المصادر العربية المفعّلة وروابطها الديناميكية من السيرفر + خريطة التفاصيل السارية
+    ar_active_ids = sync_live_ar_sources(poster, API_KEY)
     src_map = {s["id"]: s for s in CF_SOURCES}
-    ar_sources = [s for s in CF_SOURCES if s.get("lang") == "ar"]
 
     fresh_details_map = fetch_fresh_details_map(poster, API_KEY, FRESH_MIN_REMAINING_SEC)
-    print(f"[FRESH_DETAILS] Loaded {len(fresh_details_map)} fresh cached manga details from server")
+    print(f"[FRESH_DETAILS] Loaded {len(fresh_details_map)} fresh cached details")
 
     results_by_source: dict[str, list[dict]] = {}
     latency_by_source: dict[str, int] = {}
 
-    # 1. سحب الرئيسية لكل المصادر المفعّلة بالتوازي
+    # 1. سحب أحدث التحديثات من جميع المصادر العربية المفعّلة بالتوازي
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = [pool.submit(fetch_source_worker, src) for src in CF_SOURCES]
         for fut in as_completed(futures):
@@ -3200,26 +3003,26 @@ def main():
             results_by_source[sid] = items
             latency_by_source[sid] = ms
             dated = sum(1 for it in items if (it.get("updated_at_ms") or 0) >= MIN_VALID_TS_MS)
-            print(f"[SYNC] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
+            print(f"[SYNC_AR] {sid}: {len(items)} items ({dated} dated) in {ms}ms")
 
-    # 1.2. بناء فهرس starz وتصفية المصادر الإضافية للإبقاء فقط على الأعمال غير الموجودة في starz
+    # 1.2. بناء فهرس starz وتصفية المصادر العربية الإضافية (عدا azorafly)
     starz_slugs, starz_keys = fetch_starz_index(
         poster, API_KEY, fresh_details_map, results_by_source.get(PRIMARY_SOURCE_ID, [])
     )
-    filtered_results_by_source: dict[str, list[dict]] = {}
+    filtered_results: dict[str, list[dict]] = {}
     for sid, items in results_by_source.items():
         if sid in STARZ_DEDUP_SOURCES and items:
             kept, skipped_starz = filter_out_starz_works(
                 poster, API_KEY, items, starz_slugs, starz_keys, use_server_batch_match=True
             )
-            filtered_results_by_source[sid] = kept
-            print(f"[STARZ_FILTER] {sid}: kept={len(kept)} exclusive/missing | skipped_in_starz={skipped_starz}")
+            filtered_results[sid] = kept
+            print(f"[STARZ_FILTER] {sid}: kept={len(kept)} exclusive | skipped_in_starz={skipped_starz}")
         else:
-            filtered_results_by_source[sid] = items
+            filtered_results[sid] = items
 
-    # 1.5. الرفع المبكر للرئيسية (يسجّل أي فصول جديدة في بوابة الانتظار is_ready=0 بوقتها الطبيعي)
+    # 1.5. الرفع المبكر للرئيسية العربية (يسجّل أي فصول جديدة في بوابة الجاهزية is_ready=0)
     early_entries: list[dict] = []
-    for sid, items in filtered_results_by_source.items():
+    for sid, items in filtered_results.items():
         if not items or sid not in src_map:
             continue
         early_entries.append({
@@ -3231,11 +3034,11 @@ def main():
                 "ok": True,
                 "latency_ms": latency_by_source.get(sid, 0),
                 "items": items,
-                "synced_by": "github_actions_cf_worker",
+                "synced_by": "github_actions_ar_only",
             },
         })
 
-    merged_items, effective_primary = build_merged_feed(results_by_source, PRIMARY_SOURCE_ID, src_map)
+    merged_items, effective_primary = build_merged_feed_ar(results_by_source, PRIMARY_SOURCE_ID)
     if merged_items:
         early_entries.append({
             "source_id": PRIMARY_SOURCE_ID,
@@ -3246,13 +3049,12 @@ def main():
                 "ok": True,
                 "primary_source": effective_primary,
                 "items": merged_items,
-                "synced_by": "github_actions_cf_worker_merged",
+                "synced_by": "github_actions_ar_merged",
             },
         })
 
-    # لو حظر Cloudflare المصادر الأساسية المفعّلة على IP الخاص بـ GitHub،
-    # نجعل سيرفر Hostinger يسحب أحدث تحديثاتها مباشرةً حتى لا ينقطع المصدر الأساسي
-    for pri_sid in ("starz", "azorafly", "linkmanga_en"):
+    # احتياطي عبر Hostinger إذا حظر Cloudflare المصادر العربية الأساسية على IP جيت هاب
+    for pri_sid in ("starz", "azorafly"):
         if pri_sid in src_map and not results_by_source.get(pri_sid):
             try:
                 r_pri = server_request_with_retry(
@@ -3262,16 +3064,14 @@ def main():
                 )
                 if r_pri is not None and r_pri.status_code == 200:
                     j_pri = r_pri.json()
-                    cnt_pri = len(j_pri.get("items") or [])
-                    print(f"[SERVER_FEED_FALLBACK] {pri_sid}: ok={j_pri.get('ok')} items={cnt_pri}")
+                    print(f"[SERVER_FEED_FALLBACK] {pri_sid}: ok={j_pri.get('ok')} items={len(j_pri.get('items') or [])}")
             except Exception as e:
                 print(f"[SERVER_FEED_FALLBACK] {pri_sid} ERR: {type(e).__name__}")
 
     if early_entries:
         post_ingest_batches(poster, ingest_url, API_KEY, early_entries, batch_size=INGEST_BATCH_SIZE, tag="EARLY_INGEST")
-        warm_home_feeds(poster, API_KEY, force_refresh=True)
 
-    # 2. تجهيز طوابير التسخين: الأولوية القصوى لعناصر بوابة الجاهزية (staging_queue)
+    # 2. بناء طوابير الكاش الفوري: أولوية قصوى لكل عمل/فصل عربي جديد في بوابة الجاهزية + الصفحة الأولى
     bg_entries: list[dict] = []
     detail_jobs: list[tuple[dict, dict]] = []
     detail_count_by_src: dict[str, int] = defaultdict(int)
@@ -3279,8 +3079,8 @@ def main():
     skipped_fresh_keys: set[tuple[str, str]] = set()
     prefetch_jobs: list[tuple[dict, dict, dict]] = []
     seen_page_keys: set[tuple[str, str, str]] = set()
-    ar_priority_chapters_set: set[tuple[str, str]] = set()
-    server_side_staging_items: list[dict] = []
+    priority_chapters_set: set[tuple[str, str]] = set()
+    server_side_staging: list[dict] = []
 
     def is_duplicate_in_starz(sid: str, m_id: str, title: str = "") -> bool:
         if sid not in STARZ_DEDUP_SOURCES:
@@ -3293,9 +3093,7 @@ def main():
     def add_detail_job(s_obj: dict, m_obj: dict, force_bypass_fresh: bool = False) -> bool:
         sid = s_obj["id"]
         m_id = (m_obj.get("id") or "").strip().strip("/")
-        if not m_id:
-            return False
-        if is_duplicate_in_starz(sid, m_id, str(m_obj.get("title") or "")):
+        if not m_id or is_duplicate_in_starz(sid, m_id, str(m_obj.get("title") or "")):
             return False
         key = (sid, m_id)
         if key in seen_detail_keys:
@@ -3317,9 +3115,7 @@ def main():
     def add_page_job(s_obj: dict, m_obj: dict, c_obj: dict) -> None:
         m_id = (m_obj.get("id") or "").strip().strip("/")
         c_id = (c_obj.get("id") or "").strip().strip("/")
-        if not m_id or not c_id:
-            return
-        if is_duplicate_in_starz(s_obj["id"], m_id, str(m_obj.get("title") or "")):
+        if not m_id or not c_id or is_duplicate_in_starz(s_obj["id"], m_id, str(m_obj.get("title") or "")):
             return
         key = (s_obj["id"], m_id, c_id)
         if key in seen_page_keys:
@@ -3327,10 +3123,10 @@ def main():
         seen_page_keys.add(key)
         prefetch_jobs.append((s_obj, m_obj, c_obj))
 
-    # 2.1. سحب طابور بوابة الجاهزية الكامل (AR + EN) من cache_sync.php?action=staging_queue
-    staging_items = fetch_staging_queue(poster, API_KEY, max(STAGING_QUEUE_LIMIT, WARM_QUEUE_LIMIT))
-    staged_cf_details = 0
-    staged_cf_pages = 0
+    # 2.1. سحب طابور بوابة الجاهزية العربي فقط (staging_queue)
+    staging_items = fetch_ar_staging_queue(poster, API_KEY, max(STAGING_QUEUE_LIMIT, WARM_QUEUE_LIMIT), ar_active_ids)
+    staged_d = 0
+    staged_p = 0
     for st in staging_items:
         w_sid = str(st.get("source_id") or "").strip().lower()
         w_id = str(st.get("manga_id") or "").strip().strip("/")
@@ -3338,33 +3134,29 @@ def main():
         c_id = str(st.get("chapter_id") or "").strip().strip("/")
         needs_d = bool(st.get("needs_detail"))
         needs_p = bool(st.get("needs_pages")) and bool(c_id)
-
-        if not w_sid or not w_id:
-            continue
-        if is_duplicate_in_starz(w_sid, w_id, str(st.get("title") or "")):
+        if not w_sid or not w_id or is_duplicate_in_starz(w_sid, w_id, str(st.get("title") or "")):
             continue
 
         need_srv_d = False
         need_srv_p = False
 
         if needs_d:
-            if w_sid in src_map and (results_by_source.get(w_sid) or w_sid not in ("starz", "linkmanga_en")):
+            if w_sid in src_map and (results_by_source.get(w_sid) or w_sid != "starz"):
                 if add_detail_job(src_map[w_sid], {"id": w_id, "title": st.get("title") or w_id}, force_bypass_fresh=True):
-                    staged_cf_details += 1
-                    if src_map[w_sid].get("lang") == "ar":
-                        ar_priority_chapters_set.add((w_sid, w_id))
+                    staged_d += 1
+                    priority_chapters_set.add((w_sid, w_id))
             else:
                 need_srv_d = True
 
         if needs_p:
-            if c_sid in src_map and (results_by_source.get(c_sid) or c_sid not in ("starz", "linkmanga_en")):
+            if c_sid in src_map and (results_by_source.get(c_sid) or c_sid != "starz"):
                 add_page_job(src_map[c_sid], {"id": w_id, "title": st.get("title") or w_id}, {"id": c_id})
-                staged_cf_pages += 1
+                staged_p += 1
             else:
                 need_srv_p = True
 
         if need_srv_d or need_srv_p:
-            server_side_staging_items.append({
+            server_side_staging.append({
                 "origin": str(st.get("origin") or "warm_queue"),
                 "source_id": w_sid,
                 "manga_id": w_id,
@@ -3374,56 +3166,52 @@ def main():
                 "needs_pages": need_srv_p,
             })
 
-    server_side_staging_items.sort(key=lambda x: 0 if x["origin"] == "timeline_staging" else 1)
-    capped_srv_items = server_side_staging_items[:MAX_SERVER_STAGING_ITEMS]
+    server_side_staging.sort(key=lambda x: 0 if x["origin"] == "timeline_staging" else 1)
+    capped_srv = server_side_staging[:MAX_SERVER_STAGING_ITEMS]
 
     if staging_items:
         print(
-            f"[STAGING_QUEUE] Loaded {len(staging_items)} items -> "
-            f"cf_details={staged_cf_details} | cf_pages={staged_cf_pages} | "
-            f"server_api_items={len(capped_srv_items)}/{len(server_side_staging_items)}"
+            f"[STAGING_AR] Loaded {len(staging_items)} AR items -> "
+            f"details={staged_d} | pages={staged_p} | server_items={len(capped_srv)}/{len(server_side_staging)}"
         )
 
-    # 2.2. تسخين المصادر غير المحمية بـ CF بالتتابع الهادئ لتفادي 429 نهائياً
-    if capped_srv_items:
+    if capped_srv:
         srv_ok = 0
-        for it in capped_srv_items:
+        for it in capped_srv:
             label, d_ok, p_ok, hit_429 = warm_server_side_item(poster, it, API_KEY)
             if d_ok and p_ok:
                 srv_ok += 1
             print(f"[STAGING_SERVER] ({it['origin']}) {label}: detail={d_ok} pages={p_ok}")
             if hit_429:
-                print("[STAGING_SERVER] Stopping server-side loop early to protect rate limit for BG_INGEST")
+                print("[STAGING_SERVER] Early stop on 429 to protect BG_INGEST")
                 break
-        print(f"[STAGING_SERVER] Completed {srv_ok}/{len(capped_srv_items)} API-engine items")
+        print(f"[STAGING_SERVER] Completed {srv_ok}/{len(capped_srv)} items")
 
-    # 2.3. إضافة أحدث أعمال الصفحة الرئيسية لكل مصدر (بعد تصفية الموجود في starz للمصادر الإضافية)
-    for sid, items in filtered_results_by_source.items():
+    # 2.2. كاش فوري لكل عمل/فصل جديد على الصفحة الأولى من كل مصدر عربي
+    for sid, items in filtered_results.items():
         if not items or sid not in src_map:
             continue
         s_obj = src_map[sid]
-        is_ar = s_obj.get("lang") == "ar"
 
-        d_limit = PREFETCH_DETAILS_AR if is_ar else PREFETCH_DETAILS_EN
-        c_limit = PREFETCH_CHAPTERS_AR if is_ar else PREFETCH_CHAPTERS_EN
-
-        for it in items[:d_limit]:
+        for it in items[:PREFETCH_DETAILS_AR]:
             add_detail_job(s_obj, it)
 
-        for idx_it, it in enumerate(items[:c_limit]):
+        for idx_it, it in enumerate(items[:PREFETCH_CHAPTERS_AR]):
             m_id = str(it.get("id") or "").strip().strip("/")
             chs = it.get("latest_chapters") or []
-            if chs and (idx_it < 3 or (sid, m_id) not in skipped_fresh_keys):
-                add_page_job(s_obj, it, chs[0])
-            if is_ar and m_id and (sid, m_id) not in skipped_fresh_keys:
-                ar_priority_chapters_set.add((sid, m_id))
+            is_fresh_skip = (sid, m_id) in skipped_fresh_keys
+            if chs and (idx_it < 5 or not is_fresh_skip):
+                for ch_item in chs[:CHAPTERS_PER_UPDATED_WORK]:
+                    add_page_job(s_obj, it, ch_item)
+            if m_id and not is_fresh_skip:
+                priority_chapters_set.add((sid, m_id))
 
-    # 3. توسّع تدريجي للكتالوج العربي (مع استبعاد أي عمل موجود في starz لمصدري lionzmanga و lekmanga)
-    if AR_CATALOG_EXPAND_PER_SOURCE > 0 and ar_sources:
+    # 3. توسّع تدريجي هادئ للكتالوج العربي (مع استبعاد الموجود في starz للمصادر الإضافية)
+    if AR_CATALOG_EXPAND_PER_SOURCE > 0 and CF_SOURCES:
         rot_page = 2 + (int(time.time() // 1800) % 15)
         expanded_added = 0
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            c_futures = [pool.submit(fetch_ar_catalog_page, s, rot_page) for s in ar_sources]
+            c_futures = [pool.submit(fetch_ar_catalog_page, s, rot_page) for s in CF_SOURCES]
             for cf in as_completed(c_futures):
                 c_sid, c_items = cf.result()
                 if not c_items or c_sid not in src_map:
@@ -3433,7 +3221,7 @@ def main():
                         poster, API_KEY, c_items, starz_slugs, starz_keys, use_server_batch_match=True
                     )
                     if sk_cnt:
-                        print(f"[AR_EXPAND_FILTER] {c_sid} p{rot_page}: kept={len(c_items)} | skipped_in_starz={sk_cnt}")
+                        print(f"[AR_EXPAND_FILTER] {c_sid} p{rot_page}: kept={len(c_items)} | skipped={sk_cnt}")
                 if not c_items:
                     continue
                 bg_entries.append({
@@ -3441,11 +3229,7 @@ def main():
                     "action": "feed",
                     "params": {"type": "popular", "page": str(rot_page)},
                     "ttl_sec": 21600,
-                    "data": {
-                        "ok": True,
-                        "items": c_items,
-                        "synced_by": "github_actions_ar_catalog_expand",
-                    },
+                    "data": {"ok": True, "items": c_items, "synced_by": "github_actions_ar_expand"},
                 })
                 added_here = 0
                 for c_it in c_items:
@@ -3454,27 +3238,24 @@ def main():
                     if add_detail_job(src_map[c_sid], c_it):
                         added_here += 1
                         expanded_added += 1
-        print(f"[AR_EXPAND] Page {rot_page}: queued {expanded_added} additional popular AR works")
+        print(f"[AR_EXPAND] Page {rot_page}: queued {expanded_added} AR works")
 
     detail_jobs = interleave_by_source(detail_jobs, lambda pair: pair[0]["id"])
-    print(f"[PLAN] detail_jobs={len(detail_jobs)} | skipped_fresh={len(skipped_fresh_keys)} | initial_page_jobs={len(prefetch_jobs)}")
+    print(f"[PLAN_AR] detail_jobs={len(detail_jobs)} | skipped_fresh={len(skipped_fresh_keys)} | initial_page_jobs={len(prefetch_jobs)}")
 
     hostinger_detail_fallbacks: list[tuple[str, str]] = []
     seen_h_det: set[tuple[str, str]] = set()
     hostinger_page_fallbacks: list[tuple[str, str, str]] = []
     seen_h_pg: set[tuple[str, str, str]] = set()
 
-    # 4. سحب تفاصيل الأعمال وقوائم الفصول الكاملة (تُحفظ دائماً في sources_cache.sqlite)
+    # 4. سحب تفاصيل الأعمال العربية وقوائم فصولها الكاملة
     if detail_jobs:
         src_stats: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         details_ok = 0
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            d_futures = {
-                pool.submit(prefetch_detail_entry, s_obj, m_obj): (s_obj, m_obj)
-                for s_obj, m_obj in detail_jobs
-            }
+            d_futures = {pool.submit(prefetch_detail_entry, s_obj, m_obj): (s_obj, m_obj) for s_obj, m_obj in detail_jobs}
             for df in as_completed(d_futures):
-                s_orig, m_orig = d_futures[df]
+                _, m_orig = d_futures[df]
                 d_sid, d_entry, status_tag = df.result()
                 src_stats[d_sid][status_tag] += 1
                 if not d_entry:
@@ -3487,51 +3268,46 @@ def main():
                 bg_entries.append(d_entry)
                 details_ok += 1
 
+                # كاش فوري لأحدث فصلين + أول فصل للأعمال العربية الجديدة/المحدّثة
                 d_mid = d_entry["params"]["id"]
-                if (d_sid, d_mid) in ar_priority_chapters_set and d_sid in src_map:
+                if (d_sid, d_mid) in priority_chapters_set and d_sid in src_map:
                     d_chs = (d_entry.get("data") or {}).get("chapters") or []
                     if d_chs:
                         stub_item = {"id": d_mid}
-                        add_page_job(src_map[d_sid], stub_item, d_chs[0])
-                        if len(d_chs) > 1:
+                        for ch_top in d_chs[:CHAPTERS_PER_UPDATED_WORK]:
+                            add_page_job(src_map[d_sid], stub_item, ch_top)
+                        if len(d_chs) > CHAPTERS_PER_UPDATED_WORK:
                             add_page_job(src_map[d_sid], stub_item, d_chs[-1])
 
-        print(f"[DETAILS] Cached {details_ok}/{len(detail_jobs)} full manga chapter lists")
+        print(f"[DETAILS_AR] Cached {details_ok}/{len(detail_jobs)} full chapter lists")
         for s_key in sorted(src_stats.keys()):
             summary = ", ".join(f"{k}={v}" for k, v in sorted(src_stats[s_key].items()))
             print(f"[DETAILS_BY_SRC] {s_key}: {summary}")
 
-    # 4.5. مسار احتياطي لسيرفر Hostinger عند حظر التفاصيل بـ cf_403 على GitHub
+    # 4.5. مسار احتياطي عبر Hostinger للتفاصيل المحجوبة بـ cf_403
     if hostinger_detail_fallbacks:
         capped_det_fb = hostinger_detail_fallbacks[:MAX_HOSTINGER_DETAIL_FALLBACKS]
-        print(
-            f"[HOSTINGER_DETAIL_FALLBACK] Routing {len(capped_det_fb)}/{len(hostinger_detail_fallbacks)} "
-            f"CF-blocked detail(s) to Hostinger (force_server=1)"
-        )
         fb_det_ok = 0
         for fb_sid, fb_mid in capped_det_fb:
             ok_d, chs_d, hit_429 = fallback_detail_via_hostinger(poster, fb_sid, fb_mid, API_KEY)
             if ok_d:
                 fb_det_ok += 1
-                if chs_d and (fb_sid, fb_mid) in ar_priority_chapters_set:
-                    top_cid = str(chs_d[0].get("id") or "").strip().strip("/")
-                    if top_cid and (fb_sid, fb_mid, top_cid) not in seen_h_pg:
-                        seen_h_pg.add((fb_sid, fb_mid, top_cid))
-                        hostinger_page_fallbacks.append((fb_sid, fb_mid, top_cid))
-            print(f"[HOSTINGER_DETAIL_FALLBACK] {fb_sid}/{fb_mid}: ok={ok_d} chapters={len(chs_d)}")
+                if chs_d and (fb_sid, fb_mid) in priority_chapters_set:
+                    for ch_top in chs_d[:CHAPTERS_PER_UPDATED_WORK]:
+                        top_cid = str(ch_top.get("id") or "").strip().strip("/")
+                        if top_cid and (fb_sid, fb_mid, top_cid) not in seen_h_pg:
+                            seen_h_pg.add((fb_sid, fb_mid, top_cid))
+                            hostinger_page_fallbacks.append((fb_sid, fb_mid, top_cid))
+            print(f"[HOSTINGER_DETAIL_FB] {fb_sid}/{fb_mid}: ok={ok_d} chapters={len(chs_d)}")
             if hit_429:
-                print("[HOSTINGER_DETAIL_FALLBACK] Stopping early on HTTP 429 to protect BG_INGEST")
                 break
-        print(f"[HOSTINGER_DETAIL_FALLBACK] Recovered {fb_det_ok}/{len(capped_det_fb)} details via Hostinger")
+        print(f"[HOSTINGER_DETAIL_FB] Recovered {fb_det_ok}/{len(capped_det_fb)}")
 
-    # 5. سحب روابط صور الفصول (تُحفظ دائماً في chapter_pages_cache.sqlite عبر ingest)
+    # 5. سحب روابط صور الفصول العربية الجديدة فوراً
     if prefetch_jobs:
         prefetch_jobs = interleave_by_source(prefetch_jobs, lambda tri: tri[0]["id"])
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            p_futures = {
-                pool.submit(prefetch_chapter_entry, s_obj, m_obj, c_obj): (s_obj, m_obj, c_obj)
-                for s_obj, m_obj, c_obj in prefetch_jobs
-            }
+            p_futures = {pool.submit(prefetch_chapter_entry, s_obj, m_obj, c_obj): (s_obj, m_obj, c_obj) for s_obj, m_obj, c_obj in prefetch_jobs}
             prefetched = 0
             for pf in as_completed(p_futures):
                 s_orig, m_orig, c_orig = p_futures[pf]
@@ -3539,6 +3315,8 @@ def main():
                 if p_entry:
                     bg_entries.append(p_entry)
                     prefetched += 1
+                    pg_c = int((p_entry.get("data") or {}).get("count") or 0)
+                    print(f"[PAGES_AR_OK] {s_orig['id']}/{c_orig.get('id')} -> {pg_c} full pages")
                 elif s_orig["id"] in HOSTINGER_FALLBACK_SOURCES and (p_tag.startswith("cf_") or p_tag == "cb_skipped"):
                     fb_sid = s_orig["id"]
                     fb_mid = str(m_orig.get("id") or "").strip().strip("/")
@@ -3546,41 +3324,35 @@ def main():
                     if fb_mid and fb_cid and (fb_sid, fb_mid, fb_cid) not in seen_h_pg:
                         seen_h_pg.add((fb_sid, fb_mid, fb_cid))
                         hostinger_page_fallbacks.append((fb_sid, fb_mid, fb_cid))
-            print(f"[PREFETCH] Cached {prefetched}/{len(prefetch_jobs)} chapter page lists")
+            print(f"[PAGES_AR] Cached {prefetched}/{len(prefetch_jobs)} new chapter page lists")
 
-    # 5.5. مسار احتياطي لسيرفر Hostinger عند حظر صور الفصول بـ cf_403 على GitHub
+    # 5.5. مسار احتياطي عبر Hostinger لصور الفصول المحجوبة
     if hostinger_page_fallbacks:
         capped_pg_fb = hostinger_page_fallbacks[:MAX_HOSTINGER_PAGE_FALLBACKS]
-        print(
-            f"[HOSTINGER_PAGE_FALLBACK] Routing {len(capped_pg_fb)}/{len(hostinger_page_fallbacks)} "
-            f"CF-blocked chapter(s) to Hostinger (force_server=1)"
-        )
         fb_pg_ok = 0
         for fb_sid, fb_mid, fb_cid in capped_pg_fb:
             ok_p, cnt_p, hit_429 = fallback_pages_via_hostinger(poster, fb_sid, fb_mid, fb_cid, API_KEY)
             if ok_p:
                 fb_pg_ok += 1
-            print(f"[HOSTINGER_PAGE_FALLBACK] {fb_sid}/{fb_cid}: ok={ok_p} pages={cnt_p}")
+            print(f"[HOSTINGER_PAGE_FB] {fb_sid}/{fb_cid}: ok={ok_p} pages={cnt_p}")
             if hit_429:
-                print("[HOSTINGER_PAGE_FALLBACK] Stopping early on HTTP 429 to protect BG_INGEST")
                 break
-        print(f"[HOSTINGER_PAGE_FALLBACK] Recovered {fb_pg_ok}/{len(capped_pg_fb)} chapter page lists via Hostinger")
+        print(f"[HOSTINGER_PAGE_FB] Recovered {fb_pg_ok}/{len(capped_pg_fb)}")
 
-    # 6. رفع الكاش الدائم (يطلق تلقائياً الأعمال الجاهزة من بوابة الجاهزية بوقتها الطبيعي)
+    # 6. رفع الكاش الدائم (يطلق الأعمال العربية الجاهزة من بوابة الجاهزية فوراً)
     if bg_entries:
         post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=INGEST_BATCH_SIZE, tag="BG_INGEST")
 
-    # 6.5. فقرة مستقلة لسحب وتحديث الأغلفة حسب cover_priority والتحقق بالبكسل (استبدال بدون مسح القديم)
-    sync_pending_covers(poster, API_KEY, batch_limit=COVER_SYNC_BATCH_LIMIT)
+    # 6.2. إكمال تكيش جميع الفصول الناقصة (بكل صفحاتها وصورها) لعمل عربي واحد كامل في كل دورة مع راحة ضد الحظر
+    deep_complete_ar_works(poster, API_KEY, src_map, ingest_url)
 
-    # 6.55. ضغط الأغلفة الخارجية الجديدة أو الفارغة أو المحجوبة (403) إلى WebP محلي عبر محرك الإنقاذ (v7)
-    loc_fixed = run_server_localize_covers(poster, API_KEY, limit=LOCALIZE_COVERS_LIMIT)
+    # 6.5. تحديث أغلفة الأعمال العربية وضغط أي غلاف جديد/403 إلى WebP محلي عبر محرك v7
+    sync_pending_ar_covers(poster, API_KEY, batch_limit=COVER_SYNC_BATCH_LIMIT)
+    run_server_localize_covers(poster, API_KEY, limit=LOCALIZE_COVERS_LIMIT)
 
-    # 6.6. ترجمة قصص الأعمال الإنجليزية تلقائياً إلى العربية (description_ar) وحفظها دائماً على السيرفر
-    sync_pending_translations(poster, API_KEY, batch_limit=TRANSLATE_SYNC_BATCH_LIMIT)
-
-    # 7. تسخين الكاش النهائي لـ home_feed بعد إطلاق الأعمال الجاهزة وضغط الأغلفة
-    warm_home_feeds(poster, API_KEY, force_refresh=(loc_fixed > 0))
+    # 7. تسخين الرئيسية العربية فوراً ليظهر كل جديد بالصور والأغلفة المضغوطة
+    warm_ar_home_feed(poster, API_KEY, force_refresh=True)
+    print(f"[DONE_AR] Completed Arabic-only sync in {time.time() - t_run:.1f}s")
 
 
 if __name__ == "__main__":
