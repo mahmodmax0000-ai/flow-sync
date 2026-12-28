@@ -9,7 +9,8 @@ MangaFlow GitHub Actions — Arabic-Only Instant Sync & Cache Worker
   2) صفحة العمل وقائمة الفصول الكاملة (detail) في sources_cache.sqlite
   3) روابط صور الفصل الجديد (pages) في chapter_pages_cache.sqlite لتحرير العمل فوراً من بوابة الانتظار (is_ready = 1)
   4) ضغط وإنقاذ الأغلفة الجديدة كـ WebP محلي على /covers/ عبر محرك sources.php v7 (بما فيها أغلفة 403)
-  5) تسخين home_feed للغة العربية فوراً ليظهر الفصل الجديد للمستخدمين في لحظتها.
+  5) تسخين وضغط أول 3 صور من كل فصل جديد عبر img_proxy.php (Imagick WebP + كاش Cloudflare Edge)
+  6) تسخين home_feed للغة العربية فوراً ليظهر الفصل الجديد للمستخدمين في لحظتها.
 """
 
 import base64
@@ -34,6 +35,10 @@ API_ENDPOINT = os.environ.get("MANGAFLOW_INGEST_URL", "https://manga-flow.com/ap
 CACHE_SYNC_ENDPOINT = os.environ.get(
     "MANGAFLOW_CACHE_SYNC_URL",
     API_ENDPOINT.rsplit("/", 1)[0] + "/cache_sync.php",
+).strip()
+IMG_PROXY_ENDPOINT = os.environ.get(
+    "MANGAFLOW_IMG_PROXY_URL",
+    API_ENDPOINT.rsplit("/", 1)[0] + "/img_proxy.php",
 ).strip()
 API_KEY = os.environ.get("MANGAFLOW_API_KEY", "").strip()
 PRIMARY_SOURCE_ID = os.environ.get("PRIMARY_SOURCE_ID", "starz").strip().lower()
@@ -75,6 +80,10 @@ MAX_HOSTINGER_PAGE_FALLBACKS = int(os.environ.get("MAX_HOSTINGER_PAGE_FALLBACKS"
 SYNC_CONTENT_WITHOUT_COVERS = os.environ.get("SYNC_CONTENT_WITHOUT_COVERS", "0").strip().lower() in ("1", "true", "yes")
 COVER_SYNC_BATCH_LIMIT = int(os.environ.get("COVER_SYNC_BATCH_LIMIT", "15"))
 LOCALIZE_COVERS_LIMIT = int(os.environ.get("LOCALIZE_COVERS_LIMIT", "25"))
+# تسخين وضغط أول 3 صور من كل فصل جديد عبر img_proxy.php (لتسليمها بـ CF-Cache: HIT لأول قارئ)
+WARM_PROXY_IMAGES_PER_CHAPTER = int(os.environ.get("WARM_PROXY_IMAGES_PER_CHAPTER", "3"))
+WARM_PROXY_MAX_TOTAL_IMAGES = int(os.environ.get("WARM_PROXY_MAX_TOTAL_IMAGES", "36"))
+WARM_PROXY_TIMEOUT_SEC = float(os.environ.get("WARM_PROXY_TIMEOUT_SEC", "18.0"))
 COVER_MIN_HD_WIDTH = int(os.environ.get("COVER_MIN_HD_WIDTH", "420"))
 
 # المصادر العربية الإضافية التي تُكيش منها فقط الأعمال غير الموجودة في starz
@@ -2085,7 +2094,7 @@ def fallback_detail_via_hostinger(poster, source_id: str, manga_id: str, api_key
     return False, [], False
 
 
-def fallback_pages_via_hostinger(poster, source_id: str, manga_id: str, chapter_id: str, api_key: str) -> tuple[bool, int, bool]:
+def fallback_pages_via_hostinger(poster, source_id: str, manga_id: str, chapter_id: str, api_key: str) -> tuple[bool, list[str], bool]:
     try:
         r = server_request_with_retry(
             poster, "GET", API_ENDPOINT, api_key,
@@ -2093,17 +2102,17 @@ def fallback_pages_via_hostinger(poster, source_id: str, manga_id: str, chapter_
             timeout=25, max_attempts=2,
         )
         if r is None:
-            return False, 0, False
+            return False, [], False
         if r.status_code == 429:
-            return False, 0, True
+            return False, [], True
         if r.status_code == 200:
             data = r.json()
-            pages = data.get("pages") if isinstance(data.get("pages"), list) else []
+            pages = [str(u).strip() for u in (data.get("pages") or []) if isinstance(u, str) and u.strip()]
             if data.get("ok") and pages:
-                return True, len(pages), False
+                return True, pages, False
     except Exception:
         pass
-    return False, 0, False
+    return False, [], False
 
 
 def warm_server_side_item(poster, item: dict, api_key: str) -> tuple[str, bool, bool, bool]:
@@ -2935,8 +2944,9 @@ def deep_complete_ar_works(poster, api_key: str, src_map: dict[str, dict], inges
                     entries_to_push.append(p_entry)
                     print(f"[DEEP_AR_CH] {sid}/{job['chapter_id']} -> {pg_cnt} full pages")
                 elif sid in HOSTINGER_FALLBACK_SOURCES and (p_tag.startswith("cf_") or p_tag == "cb_skipped"):
-                    ok_p, cnt_p, hit_429 = fallback_pages_via_hostinger(poster, sid, job["manga_id"], job["chapter_id"], api_key)
+                    ok_p, fb_pages, hit_429 = fallback_pages_via_hostinger(poster, sid, job["manga_id"], job["chapter_id"], api_key)
                     if ok_p:
+                        cnt_p = len(fb_pages)
                         total_saved_chapters += 1
                         total_saved_images += cnt_p
                         print(f"[DEEP_AR_FB] {sid}/{job['chapter_id']} -> {cnt_p} full pages (Hostinger)")
@@ -2956,6 +2966,91 @@ def deep_complete_ar_works(poster, api_key: str, src_map: dict[str, dict], inges
 
     if total_saved_chapters > 0:
         print(f"[DEEP_AR] Done: {total_saved_chapters} full chapters ({total_saved_images:,} total pages/images) across {works_completed} work(s)")
+
+
+def warm_chapter_images_via_proxy(
+    poster,
+    api_key: str,
+    chapter_targets: list[tuple[str, list[str]]],
+    src_map: dict[str, dict],
+) -> None:
+    """
+    تسخين وضغط أول 3 صور من كل فصل عربي جديد عبر img_proxy.php بنفس صيغة رابط التطبيق
+    (url + ref + w=0 + key) حتى يأخذ أول قارئ نسخة WebP جاهزة بـ CF-Cache: HIT خلال ~300ms.
+    """
+    if WARM_PROXY_IMAGES_PER_CHAPTER <= 0 or WARM_PROXY_MAX_TOTAL_IMAGES <= 0 or not chapter_targets:
+        return
+
+    jobs: list[tuple[str, str, str]] = []  # (source_id, img_url, referer)
+    seen_urls: set[str] = set()
+
+    for sid, pages in chapter_targets:
+        if not pages:
+            continue
+        base_url = str((src_map.get(sid) or {}).get("base") or "").rstrip("/")
+        ref = (base_url + "/") if base_url else ""
+        taken = 0
+        for raw_u in pages:
+            u = str(raw_u or "").strip()
+            if not u or not u.lower().startswith(("http://", "https://")):
+                continue
+            if "/covers/" in u.lower() or "img_proxy.php" in u.lower():
+                continue
+            if u in seen_urls:
+                continue
+            seen_urls.add(u)
+            jobs.append((sid, u, ref))
+            taken += 1
+            if taken >= WARM_PROXY_IMAGES_PER_CHAPTER:
+                break
+
+    if not jobs:
+        return
+
+    jobs = interleave_by_source(jobs, lambda tri: tri[0])[:WARM_PROXY_MAX_TOTAL_IMAGES]
+    ok_cnt = 0
+    cf_hits = 0
+    webp_compressed = 0
+    saved_kb_total = 0.0
+    fail_cnt = 0
+
+    for sid, img_url, ref in jobs:
+        pace_server_request(0.65)
+        params = {"url": img_url}
+        if ref:
+            params["ref"] = ref
+        params["w"] = "0"
+        params["key"] = api_key
+        try:
+            r = poster.get(
+                IMG_PROXY_ENDPOINT,
+                params=params,
+                headers={"X-MangaFlow-Key": api_key, "Accept": "image/webp,image/*,*/*;q=0.8"},
+                timeout=WARM_PROXY_TIMEOUT_SEC,
+            )
+            if r.status_code == 429:
+                print(f"[WARM_PROXY] Early stop on HTTP 429 after {ok_cnt}/{len(jobs)} images")
+                break
+            if r.status_code == 200 and r.content and len(r.content) >= 256:
+                ok_cnt += 1
+                cf_st = str(r.headers.get("cf-cache-status") or "").upper()
+                opt_m = str(r.headers.get("x-mf-img-opt") or "").lower()
+                orig_b = str(r.headers.get("x-mf-orig-bytes") or "").strip()
+                if cf_st == "HIT":
+                    cf_hits += 1
+                if "webp" in opt_m:
+                    webp_compressed += 1
+                if orig_b.isdigit() and int(orig_b) > len(r.content):
+                    saved_kb_total += (int(orig_b) - len(r.content)) / 1024.0
+            else:
+                fail_cnt += 1
+        except Exception:
+            fail_cnt += 1
+
+    print(
+        f"[WARM_PROXY] Warmed {ok_cnt}/{len(jobs)} chapter images via img_proxy.php "
+        f"(cf_hit={cf_hits} | new_webp={webp_compressed} | saved={saved_kb_total:.0f}KB | fail={fail_cnt})"
+    )
 
 
 def warm_ar_home_feed(poster, api_key: str, force_refresh: bool = True) -> None:
@@ -3259,7 +3354,11 @@ def main():
                 d_sid, d_entry, status_tag = df.result()
                 src_stats[d_sid][status_tag] += 1
                 if not d_entry:
-                    if d_sid in HOSTINGER_FALLBACK_SOURCES and (status_tag.startswith("cf_") or status_tag == "cb_skipped"):
+                    if d_sid in HOSTINGER_FALLBACK_SOURCES and (
+                        status_tag.startswith("cf_")
+                        or status_tag == "cb_skipped"
+                        or (d_sid == "azorafly" and status_tag == "no_chapters")
+                    ):
                         fb_mid = (m_orig.get("id") or "").strip().strip("/")
                         if fb_mid and (d_sid, fb_mid) not in seen_h_det:
                             seen_h_det.add((d_sid, fb_mid))
@@ -3303,6 +3402,8 @@ def main():
                 break
         print(f"[HOSTINGER_DETAIL_FB] Recovered {fb_det_ok}/{len(capped_det_fb)}")
 
+    proxy_warm_targets: list[tuple[str, list[str]]] = []
+
     # 5. سحب روابط صور الفصول العربية الجديدة فوراً
     if prefetch_jobs:
         prefetch_jobs = interleave_by_source(prefetch_jobs, lambda tri: tri[0]["id"])
@@ -3315,8 +3416,10 @@ def main():
                 if p_entry:
                     bg_entries.append(p_entry)
                     prefetched += 1
-                    pg_c = int((p_entry.get("data") or {}).get("count") or 0)
-                    print(f"[PAGES_AR_OK] {s_orig['id']}/{c_orig.get('id')} -> {pg_c} full pages")
+                    p_list = (p_entry.get("data") or {}).get("pages") or []
+                    if p_list:
+                        proxy_warm_targets.append((s_orig["id"], p_list))
+                    print(f"[PAGES_AR_OK] {s_orig['id']}/{c_orig.get('id')} -> {len(p_list)} full pages")
                 elif s_orig["id"] in HOSTINGER_FALLBACK_SOURCES and (p_tag.startswith("cf_") or p_tag == "cb_skipped"):
                     fb_sid = s_orig["id"]
                     fb_mid = str(m_orig.get("id") or "").strip().strip("/")
@@ -3331,10 +3434,11 @@ def main():
         capped_pg_fb = hostinger_page_fallbacks[:MAX_HOSTINGER_PAGE_FALLBACKS]
         fb_pg_ok = 0
         for fb_sid, fb_mid, fb_cid in capped_pg_fb:
-            ok_p, cnt_p, hit_429 = fallback_pages_via_hostinger(poster, fb_sid, fb_mid, fb_cid, API_KEY)
+            ok_p, fb_pages, hit_429 = fallback_pages_via_hostinger(poster, fb_sid, fb_mid, fb_cid, API_KEY)
             if ok_p:
                 fb_pg_ok += 1
-            print(f"[HOSTINGER_PAGE_FB] {fb_sid}/{fb_cid}: ok={ok_p} pages={cnt_p}")
+                proxy_warm_targets.append((fb_sid, fb_pages))
+            print(f"[HOSTINGER_PAGE_FB] {fb_sid}/{fb_cid}: ok={ok_p} pages={len(fb_pages)}")
             if hit_429:
                 break
         print(f"[HOSTINGER_PAGE_FB] Recovered {fb_pg_ok}/{len(capped_pg_fb)}")
@@ -3342,6 +3446,9 @@ def main():
     # 6. رفع الكاش الدائم (يطلق الأعمال العربية الجاهزة من بوابة الجاهزية فوراً)
     if bg_entries:
         post_ingest_batches(poster, ingest_url, API_KEY, bg_entries, batch_size=INGEST_BATCH_SIZE, tag="BG_INGEST")
+
+    # 6.1. تسخين وضغط أول 3 صور من الفصول الجديدة عبر img_proxy.php (لتسليمها فوراً كـ WebP من Cloudflare Edge)
+    warm_chapter_images_via_proxy(poster, API_KEY, proxy_warm_targets, src_map)
 
     # 6.2. إكمال تكيش جميع الفصول الناقصة (بكل صفحاتها وصورها) لعمل عربي واحد كامل في كل دورة مع راحة ضد الحظر
     deep_complete_ar_works(poster, API_KEY, src_map, ingest_url)
