@@ -1,8 +1,8 @@
-name: Sync MangaFlow Sources & Staging Gate
+name: Sync MangaFlow Arabic & Full Chapters
 
 on:
   schedule:
-    # تشغيل تلقائي كل 15 دقيقة لتحديث المصادر وتفريغ بوابة الكاش
+    # تشغيل تلقائي كل 15 دقيقة لتحديث المصادر العربية وتكيش الفصول الكاملة
     - cron: "*/15 * * * *"
   workflow_dispatch:
   repository_dispatch:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -25,11 +25,17 @@ jobs:
           python-version: "3.11"
 
       - name: Install scraper dependencies
-        run: pip install --no-cache-dir curl_cffi beautifulsoup4
+        run: pip install --no-cache-dir curl_cffi beautifulsoup4 pillow
 
-      - name: Run CF Sync & Staging Gate Worker
+      - name: Run Arabic Instant & Full-Chapter Sync Worker
         env:
           MANGAFLOW_API_KEY: ${{ secrets.MANGAFLOW_API_KEY }}
           MANGAFLOW_INGEST_URL: "https://manga-flow.com/api/v1/sources.php"
           MANGAFLOW_CACHE_SYNC_URL: "https://manga-flow.com/api/v1/cache_sync.php"
+          # إعدادات الكاش الكامل والراحة ضد الحظر
+          CHAPTERS_PER_UPDATED_WORK: "3"
+          DEEP_COMPLETE_WORKS_PER_RUN: "1"
+          DEEP_MAX_CHAPTERS_PER_RUN: "40"
+          DEEP_REST_EVERY_CHAPTERS: "15"
+          DEEP_REST_SECONDS: "12"
         run: python scripts/cf_sync_worker.py
